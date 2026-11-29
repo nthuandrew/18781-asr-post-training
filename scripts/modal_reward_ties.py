@@ -28,25 +28,31 @@ if modal.is_local():
 else:
     wandb_secret = modal.Secret.from_dict({})
 
-tracking_image = modal.Image.debian_slim(python_version="3.11").pip_install("wandb")
+tracking_image = (
+    modal.Image.debian_slim(python_version="3.11").pip_install("wandb")
+    .env({"PYTHONPATH": "/repo"})
+    .add_local_file(ROOT / "experiments/__init__.py", "/repo/experiments/__init__.py")
+    .add_local_file(ROOT / "experiments/wandb_tracking.py", "/repo/experiments/wandb_tracking.py")
+)
 
 
-@app.function(image=tracking_image, secrets=[wandb_secret], timeout=120, retries=0)
+@app.function(image=tracking_image, secrets=[wandb_secret], timeout=240, retries=0)
 def check_wandb():
     import wandb
     wandb.login(verify=True, timeout=30)
     run = wandb.init(project="asr-reward-ties", job_type="connectivity-check", mode="online",
                      settings=wandb.Settings(init_timeout=45))
-    path, url = run.path, run.url
+    path, url, base_url = run.path, run.url, run.settings.base_url
     run.log({"connection_probe": 1})
     run.summary["connection_verified"] = True
     run.finish()
-    remote = wandb.Api(timeout=30).run(path)
-    if not remote.summary.get("connection_verified") or not any(
-        row.get("connection_probe") == 1 for row in remote.scan_history(keys=["connection_probe"])
-    ):
-        raise RuntimeError("W&B write/read verification failed")
-    return {"path": path, "url": url, "verified": True}
+    from experiments.wandb_tracking import verify_run
+    result = verify_run(
+        wandb, path, base_url=base_url,
+        summary={"connection_verified": True}, history={"connection_probe": 1},
+    )
+    return {**result, "url": url}
+
 
 
 image = (

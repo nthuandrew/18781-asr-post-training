@@ -28,6 +28,7 @@ from experiments.asr_common import (
 )
 from experiments.grpo import group_advantages
 from experiments.tie_policy import loss_weights
+from experiments.wandb_tracking import verify_run
 
 
 def run(values, persist=lambda: None):
@@ -277,14 +278,13 @@ def run(values, persist=lambda: None):
         persist()
     if run_wandb:
         run_wandb.summary.update(summary)
-        path = run_wandb.path
+        path, base_url = run_wandb.path, run_wandb.settings.base_url
         run_wandb.finish()
-        remote = wandb.Api(timeout=30).run(path)
-        if remote.summary.get("updates") != updates:
-            raise RuntimeError("W&B final-summary readback failed")
-        if updates and not any(row.get("update") == updates for row in remote.scan_history(keys=["update"])):
-            raise RuntimeError("W&B training-history readback failed")
-        (out / "wandb_verified.json").write_text(json.dumps({"path": path, "updates": updates}))
+        verification = verify_run(
+            wandb, path, base_url=base_url, summary={"updates": updates},
+            history={"update": updates} if updates else None,
+        )
+        (out / "wandb_verified.json").write_text(json.dumps({**verification, "updates": updates}))
         persist()
     return summary
 

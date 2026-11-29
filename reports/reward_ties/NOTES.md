@@ -107,3 +107,24 @@ network restoration. Raw client logs are in `outputs/launch_checks/` (git-ignore
 Seven routing tests, source compilation, Modal definition import, and a synthetic
 artifact-summary check pass locally. No GPU forward/backward or real validation
 run has been verified; these local checks are not a substitute for the pilot.
+
+## 2026-11-29 — first cloud W&B probe and readback fix
+
+User-provided Modal logs establish that CPU execution works, WANDB_API_KEY is
+accepted for mira_10623, and W&B 0.31.2 uploaded probe history and summary to the
+Forge-hosted project. Probe run: jsg4hvqr. The immediate API readback predicate
+failed before the GPU call. The old error did not distinguish summary visibility
+from history visibility, so indexing delay/backend history behavior remains a
+hypothesis rather than a confirmed diagnosis.
+
+Replaced immediate one-shot checks with five bounded attempts and fresh API
+objects, explicitly using the run's actual base URL. If scan_history is empty,
+try sampled history as well. Diagnostics now identify observed summary values,
+history verification and exception type without printing credential/response
+contents. Applied the same fix to final training-history verification. Four
+mocked regression tests pass (delayed summary, alternate history endpoint,
+missing-history failure, and safe API-error reporting). Cloud retry is pending.
+
+Main takeaway: the cloud credentials and upload path already work. The failed
+readback gate does not show that W&B upload failed, and the GPU trainer has not
+yet been exercised by this invocation.
