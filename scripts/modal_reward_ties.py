@@ -1,0 +1,72 @@
+"""Run one bounded pilot; artifacts and the reservation ledger live on a Volume.
+
+modal run scripts/modal_reward_ties.py --mode fallback
+"""
+
+import json
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import modal
+
+ROOT = Path(__file__).resolve().parents[1]
+app = modal.App("mira-asr-reward-ties")
+volume = modal.Volume.from_name("mira-asr-reward-ties", create_if_missing=True)
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "libsndfile1", "ffmpeg", "build-essential", "cmake")
+    .pip_install("torch==2.6.0", "torchaudio==2.6.0", "numpy<2")
+    .pip_install("espnet", "espnet_model_zoo", "datasets<4", "soundfile", "jiwer", "pyyaml", "wandb", "sentencepiece")
+    .env({"HF_HOME": "/artifacts/cache/huggingface", "WANDB_MODE": "offline", "PYTHONPATH": "/repo"})
+)
+for folder in ("experiments", "evaluation", "data_prep"):
+    image = image.add_local_dir(ROOT / folder, f"/repo/{folder}", ignore=["__pycache__", "*.pyc"])
+
+
+@app.function(
+    image=image, gpu="A100-40GB", cpu=2, memory=32768,
+    volumes={"/artifacts": volume}, timeout=1200, retries=0,
+    max_containers=1, scaledown_window=2,
+)
+def pilot(values, source_revision):
+    # Sequential single-container admission; reserve the full hard timeout even
+    # when a run finishes early. This is a conservative ledger, not a billing API.
+    root = Path("/artifacts")
+    ledger_path = root / "reservations.json"
+    ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else []
+    reservation = 2.0
+    if sum(row["reserved_usd"] for row in ledger) + reservation > 85:
+        raise RuntimeError("Experiment reservations exhausted; preserve $15 overhead margin")
+    run_id = f"{values['training']['mode']}-{values['runtime']['seed']}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    ledger.append({"run_id": run_id, "reserved_usd": reservation, "status": "reserved"})
+    ledger_path.write_text(json.dumps(ledger, indent=2))
+    volume.commit()
+    values["runtime"]["output_dir"] = f"/artifacts/runs/{run_id}"
+    values["source_revision"] = source_revision
+    try:
+        from experiments.reward_ties import run
+        result = run(values, persist=volume.commit)
+        ledger[-1]["status"] = "complete"
+        return {"run_id": run_id, **result}
+    except BaseException:
+        ledger[-1]["status"] = "failed"
+        raise
+    finally:
+        ledger_path.write_text(json.dumps(ledger, indent=2))
+        volume.commit()
+
+
+@app.local_entrypoint()
+def main(mode: str = "fallback", seed: int = 13):
+    if mode not in {"sft", "grpo", "mixed", "fallback"}:
+        raise ValueError("mode must be sft, grpo, mixed, or fallback")
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["training"]["mode"] = mode
+    values["runtime"]["seed"] = seed
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
+    if dirty:
+        raise RuntimeError("Commit source changes before launching a reproducible run")
+    print(json.dumps(pilot.remote(values, revision), indent=2))

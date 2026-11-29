@@ -1,0 +1,78 @@
+# Reward-tie experiment log
+
+## Question
+
+When candidate rewards tie, does using the audio for supervised learning improve
+accuracy per compute budget compared with skipping it? Does adaptive routing beat
+both pure preprocessed SFT and an unconditional supervised auxiliary loss?
+
+## 2026-11-29 — implementation and evidence audit
+
+**Observed upstream:** usable groups fall from 89.5% to 15.8%, while roughly 16
+textual candidates remain. Preprocessed SFT is the strongest accuracy/style
+baseline. The reward already includes WER, and the trainer already accumulates
+accepted groups. Merely adding continuous rewards or filtering ties is not a new
+intervention.
+
+**Implementation:** four modes share one runner: `sft`, `grpo`, `mixed`, `fallback`.
+Reward references stay raw. Only supervised targets use `format_sft_v1`.
+Fallback uses supervision on ties or missing candidates. Logs distinguish those
+cases. Threshold and SFT scale are explicit parameters.
+
+**Main takeaway so far:** this is a hypothesis, not an improvement claim. Reward
+variance can disappear because candidates differ only in punctuation/case, because
+the metric misses a meaningful difference, or because candidates have converged.
+Track normalized textual diversity alongside reward diversity before choosing a fix.
+
+**Fairness:** this runner uses one optimizer pass, fixed batches of *attempted*
+audio examples, and the same LR across modes. Upstream v3 uses four passes and
+batches of *accepted* groups. Therefore its published GRPO numbers are context,
+not a directly reproduced control. Our `grpo` mode is the matched control for this
+experiment. Fixed mixed loss applies SFT to every example; fallback applies it only
+to uninformative groups. Both use the same SFT coefficient (initially 0.1).
+Pure SFT uses coefficient 1. Include coefficient sensitivity before conclusions.
+
+**Scope:** retained upstream beam hypotheses and length-averaged sequence scores.
+This is GRPO-style optimization, not standard sampled token-level GRPO. Logged KL
+is a sequence-score proxy, not an exact token-distribution KL. At one optimization
+pass the clipping constraint is inactive, so no clipping benefit is claimed.
+
+**Planned stages:** 64-example / 300-second pilot; then 512–1,024 examples for
+screening only if throughput permits; use validation for selection; reserve the
+647-example test set for the final comparison. Compare wall time including model
+setup and candidate generation, not only optimizer steps. Repeat the best method
+and the strongest control with additional seeds if budget permits.
+
+**Tracking:** flushed JSONL is authoritative; W&B runs offline by default. Save
+resolved config, package versions, source revision, sample IDs, candidate text,
+reward components, routing, losses, timing, optimizer state and checkpoints.
+Checkpoint state supports inspection; automatic resume is deliberately not added.
+No entropy metric is claimed because token distributions are not retained.
+
+**Budget:** total authorization $100. Modal wrapper reserves $2 per invocation,
+never refunds a reservation, caps reservations at $85, and leaves $15 for image
+build/startup/storage and price-estimation error. A100-40GB, 2 CPU cores, 32 GiB
+host RAM, max one container, no retries, hard 1,200-second invocation timeout.
+Reservations are estimates, not actual Modal billing or an account-level cap.
+Launch one pilot at a time and inspect actual usage before expanding. Failed
+admitted runs retain their reservation. Training has a soft 300-second limit;
+model setup, a slow iteration, checkpointing and optional evaluation can extend it.
+
+**Execution blockers:** original checkout Git metadata is read-only; terminal
+network cannot resolve GitHub. Created an isolated local clone on
+`mira/reward-tie-fallback`, synchronized 50 upstream text files through the GitHub
+connector, and retained local history. This is not a normal remote fetch: upstream
+binary report figures and PDF were not downloaded. GitHub connector denied remote
+branch creation (403 Resource not accessible by integration). No remote push yet.
+Modal profile listing reports unknown/misconfigured workspaces; a bounded launch
+attempt will determine whether cloud execution is possible here.
+
+## Update after every training run
+
+- Run ID / source revision / seed / config:
+- Actual cost and cumulative spend (from Modal):
+- Candidate generation vs update time:
+- Tie rate and normalized-text diversity:
+- Validation fidelity/style results:
+- Insight supported by this run:
+- Main takeaway and next decision:

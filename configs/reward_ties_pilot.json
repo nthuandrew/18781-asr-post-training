@@ -1,0 +1,20 @@
+{
+  "model": {"tag": "espnet/owsm_v4_base_102M", "lang_sym": "<eng>", "task_sym": "<asr>"},
+  "dataset": {
+    "path": "google/fleurs", "subset": "en_us", "train_split": "train",
+    "eval_split": "validation", "train_examples": 64, "eval_examples": 32,
+    "selection": "shuffle", "train_text_transform": "none"
+  },
+  "training": {
+    "mode": "fallback", "epochs": 1, "batch_size": 2,
+    "learning_rate": 0.000005, "num_hypotheses": 4,
+    "kl_beta": 0.01, "max_grad_norm": 2.0,
+    "sft_weight": 0.1, "tie_threshold": 0.000001,
+    "max_seconds": 300, "checkpoint_every": 8
+  },
+  "reward": {"format_weight": 1.0, "wer_weight": 1.5, "wer_tolerance": 0.0},
+  "runtime": {"seed": 13, "device": "cuda", "output_dir": "outputs/reward_ties_pilot"},
+  "tracking": {"wandb": true},
+  "evaluate": false,
+  "source_tree": "cdc8efc973f41b4bdf2f881b9eea794f09c1e172"
+}
