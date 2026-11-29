@@ -126,3 +126,23 @@ Smoke command after installing the optional environment:
 .venv/bin/python scripts/qwen2_audio_smoke.py \
   --config configs/audio_llm/qwen2_audio_smoke.yaml
 ```
+
+## Implemented commands
+
+QLoRA SFT smoke training:
+
+```bash
+.venv/bin/python scripts/run_audio_llm_sft.py \
+  --config configs/audio_llm/qwen2_audio_sft_smoke.yaml
+```
+
+Base or adapter evaluation across correct, shuffled, muted, and absent audio:
+
+```bash
+.venv/bin/python scripts/evaluate_audio_llm.py \
+  --config configs/audio_llm/qwen2_audio_eval_smoke.yaml
+```
+
+Set `model.adapter_path` in the evaluation config to the SFT adapter directory
+to evaluate the trained model. Evaluation prompts come from a held-out wording
+bank (`instruction_split: eval`) rather than the training templates.

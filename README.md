@@ -86,3 +86,12 @@ test is intentionally separate from unit tests because it downloads a 7B model:
 .venv/bin/python scripts/qwen2_audio_smoke.py \
   --config configs/audio_llm/qwen2_audio_smoke.yaml
 ```
+
+The next-stage QLoRA and anti-shortcut evaluation entry points are:
+
+```bash
+.venv/bin/python scripts/run_audio_llm_sft.py \
+  --config configs/audio_llm/qwen2_audio_sft_smoke.yaml
+.venv/bin/python scripts/evaluate_audio_llm.py \
+  --config configs/audio_llm/qwen2_audio_eval_smoke.yaml
+```

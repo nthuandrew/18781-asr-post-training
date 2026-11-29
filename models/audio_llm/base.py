@@ -17,6 +17,17 @@ class AudioLLMInterface(ABC):
     def sft_loss(self, audio: Any, instruction: str, target: str) -> Any:
         """Return assistant-only teacher-forced loss for one example."""
 
+    def sft_batch_loss(
+        self,
+        audios: Sequence[Any],
+        instructions: Sequence[str],
+        targets: Sequence[str],
+    ) -> Any:
+        """Return assistant-only teacher-forced loss for a heterogeneous batch."""
+        if not (len(audios) == len(instructions) == len(targets) == 1):
+            raise NotImplementedError("This backend does not implement batched SFT")
+        return self.sft_loss(audios[0], instructions[0], targets[0])
+
     @abstractmethod
     def sequence_log_probs(
         self,

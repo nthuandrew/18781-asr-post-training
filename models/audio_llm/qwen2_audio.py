@@ -161,27 +161,48 @@ class Qwen2AudioWrapper(AudioLLMInterface):
     def sampling_rate(self) -> int:
         return int(self.processor.feature_extractor.sampling_rate)
 
-    def _messages(self, instruction: str, target: str | None = None) -> list[dict[str, Any]]:
+    def _messages(
+        self,
+        instruction: str,
+        target: str | None = None,
+        *,
+        include_audio: bool = True,
+    ) -> list[dict[str, Any]]:
+        user_content: list[dict[str, str]] = []
+        if include_audio:
+            user_content.append({"type": "audio"})
+        user_content.append({"type": "text", "text": instruction})
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
             {
                 "role": "user",
-                "content": [
-                    {"type": "audio"},
-                    {"type": "text", "text": instruction},
-                ],
+                "content": user_content,
             },
         ]
         if target is not None:
             messages.append({"role": "assistant", "content": target})
         return messages
 
-    def _render(self, instruction: str, target: str | None = None) -> str:
+    def _render(
+        self,
+        instruction: str,
+        target: str | None = None,
+        *,
+        include_audio: bool = True,
+    ) -> str:
         return self.processor.apply_chat_template(
-            self._messages(instruction, target),
+            self._messages(instruction, target, include_audio=include_audio),
             add_generation_prompt=target is None,
             tokenize=False,
         )
+
+    def _to_device(self, inputs: Mapping[str, Any]) -> Mapping[str, Any]:
+        if hasattr(inputs, "to"):
+            return inputs.to(self.device)
+        return {
+            key: value.to(self.device) if torch.is_tensor(value) else value
+            for key, value in inputs.items()
+        }
 
     def _process(self, texts: Sequence[str], audios: Sequence[Any]) -> Mapping[str, Any]:
         inputs = self.processor(
@@ -191,23 +212,23 @@ class Qwen2AudioWrapper(AudioLLMInterface):
             return_tensors="pt",
             padding=True,
         )
-        if hasattr(inputs, "to"):
-            return inputs.to(self.device)
-        return {
-            key: value.to(self.device) if torch.is_tensor(value) else value
-            for key, value in inputs.items()
-        }
+        return self._to_device(inputs)
 
-    def _labeled_batch(
-        self, audio: Any, instruction: str, targets: Sequence[str]
+    def _labeled_batch_many(
+        self,
+        audios: Sequence[Any],
+        instructions: Sequence[str],
+        targets: Sequence[str],
     ) -> tuple[Mapping[str, Any], torch.Tensor]:
-        if not targets:
-            raise ValueError("At least one target is required")
-        prompts = [self._render(instruction)] * len(targets)
-        full_texts = [self._render(instruction, target) for target in targets]
-        audio_batch = [audio] * len(targets)
-        prompt_inputs = self._process(prompts, audio_batch)
-        full_inputs = self._process(full_texts, audio_batch)
+        if not audios or not (len(audios) == len(instructions) == len(targets)):
+            raise ValueError("Audio, instruction, and target batches must be non-empty and aligned")
+        prompts = [self._render(instruction) for instruction in instructions]
+        full_texts = [
+            self._render(instruction, target)
+            for instruction, target in zip(instructions, targets)
+        ]
+        prompt_inputs = self._process(prompts, audios)
+        full_inputs = self._process(full_texts, audios)
         labels = mask_response_labels(
             full_inputs["input_ids"],
             full_inputs["attention_mask"],
@@ -215,6 +236,18 @@ class Qwen2AudioWrapper(AudioLLMInterface):
             prompt_inputs["attention_mask"],
         )
         return full_inputs, labels
+
+    def _labeled_batch(
+        self, audio: Any, instruction: str, targets: Sequence[str]
+    ) -> tuple[Mapping[str, Any], torch.Tensor]:
+        if not targets:
+            raise ValueError("At least one target is required")
+        audio_batch = [audio] * len(targets)
+        return self._labeled_batch_many(
+            audio_batch,
+            [instruction] * len(targets),
+            targets,
+        )
 
     def generate(self, audio: Any, instruction: str, **kwargs: Any) -> str:
         prompt = self._render(instruction)
@@ -231,8 +264,37 @@ class Qwen2AudioWrapper(AudioLLMInterface):
             clean_up_tokenization_spaces=False,
         )[0].strip()
 
+    def generate_text_only(self, instruction: str, **kwargs: Any) -> str:
+        """Generate without an audio placeholder for an acoustic-reliance ablation."""
+        prompt = self._render(instruction, include_audio=False)
+        inputs = self.processor(
+            text=[prompt], return_tensors="pt", padding=True
+        )
+        inputs = self._to_device(inputs)
+        generation_kwargs = {"max_new_tokens": 128, "do_sample": False, **kwargs}
+        with torch.no_grad():
+            generated = self.model.generate(**inputs, **generation_kwargs)
+        response_ids = generated[:, inputs["input_ids"].shape[1] :]
+        return self.processor.batch_decode(
+            response_ids,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )[0].strip()
+
     def sft_loss(self, audio: Any, instruction: str, target: str) -> torch.Tensor:
         inputs, labels = self._labeled_batch(audio, instruction, [target])
+        outputs = self.model(**inputs, labels=labels, use_cache=False)
+        if outputs.loss is None:
+            raise RuntimeError("Qwen2-Audio did not return an SFT loss")
+        return outputs.loss
+
+    def sft_batch_loss(
+        self,
+        audios: Sequence[Any],
+        instructions: Sequence[str],
+        targets: Sequence[str],
+    ) -> torch.Tensor:
+        inputs, labels = self._labeled_batch_many(audios, instructions, targets)
         outputs = self.model(**inputs, labels=labels, use_cache=False)
         if outputs.loss is None:
             raise RuntimeError("Qwen2-Audio did not return an SFT loss")

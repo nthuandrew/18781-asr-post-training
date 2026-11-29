@@ -1,7 +1,23 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
+from transformers import Qwen2AudioConfig, Qwen2AudioForConditionalGeneration
 
 from data_prep.instruction_dataset import AudioInstructionExample
+from data_prep.instruction_dataset import (
+    build_instruction_example,
+    instruction_for_task,
+    target_for_task,
+)
+from evaluation.instruction_metrics import (
+    entity_set_metrics,
+    instruction_metrics,
+    parse_structured_response,
+    word_error_components,
+)
+from experiments.audio_llm.evaluate import _mean_metrics
+from experiments.audio_llm.sft import _attach_lora, load_config
 from models.audio_llm.qwen2_audio import (
     mask_response_labels,
     response_token_log_probs,
@@ -70,3 +86,128 @@ def test_instruction_example_validates_task_and_serializes_entities() -> None:
             reference="hello",
             task_type="unknown",
         )
+
+
+def test_instruction_templates_hold_out_eval_wording_and_are_deterministic() -> None:
+    train_a = instruction_for_task(
+        "7", "display_format", instruction_split="train", seed=13
+    )
+    train_b = instruction_for_task(
+        "7", "display_format", instruction_split="train", seed=13
+    )
+    evaluation = instruction_for_task(
+        "7", "display_format", instruction_split="eval", seed=13
+    )
+
+    assert train_a == train_b
+    assert train_a[0] != evaluation[0]
+
+
+def test_task_targets_and_expansion_preserve_acoustic_reference() -> None:
+    structured = target_for_task("call twenty one", "structured_output", ("21",))
+    valid, transcript, entities = parse_structured_response(structured)
+    example = build_instruction_example(
+        sample_id="7",
+        audio=[0.0],
+        reference="call twenty one",
+        task_type="display_format",
+        instruction_split="train",
+        seed=13,
+    )
+
+    assert valid is True
+    assert transcript == "call 21."
+    assert entities == ("21",)
+    assert example.reference == "call twenty one"
+    assert example.response == "call 21."
+
+
+def test_word_error_components_separate_insertions_from_substitutions() -> None:
+    metrics = word_error_components("a b c", "a x c d")
+
+    assert metrics["substitutions"] == 1
+    assert metrics["insertions"] == 1
+    assert metrics["deletions"] == 0
+    assert metrics["wer_from_components"] == pytest.approx(2 / 3)
+
+
+def test_instruction_metrics_report_target_and_acoustic_wer_separately() -> None:
+    metrics = instruction_metrics(
+        task_type="clean_transcript",
+        reference="um hello world",
+        target="hello world",
+        prediction="hello world",
+    )
+
+    assert metrics["wer"] == pytest.approx(1 / 3)
+    assert metrics["target_wer"] == 0.0
+    assert metrics["instruction_compliance"] == 1.0
+
+
+def test_entity_metrics_penalize_unsupported_entities() -> None:
+    metrics = entity_set_metrics(["Andrew", "21"], ["Andrew", "22"])
+
+    assert metrics["entity_precision"] == 0.5
+    assert metrics["entity_recall"] == 0.5
+    assert metrics["unsupported_entity_rate"] == 0.5
+
+
+def test_audio_llm_sft_smoke_config_is_parseable() -> None:
+    config = load_config("configs/audio_llm/qwen2_audio_sft_smoke.yaml")
+
+    assert config.model.load_in_4bit is True
+    assert config.dataset.task_types == (
+        "verbatim",
+        "display_format",
+        "structured_output",
+    )
+    assert config.training.steps == 2
+
+
+def test_evaluation_summary_averages_nested_numeric_metrics() -> None:
+    summary = _mean_metrics(
+        [
+            {"metrics": {"wer": 0.2, "instruction_compliance": 1.0}},
+            {"metrics": {"wer": 0.4, "instruction_compliance": 0.0}},
+        ]
+    )
+
+    assert summary == {"instruction_compliance": 0.5, "wer": pytest.approx(0.3)}
+
+
+def test_lora_targets_only_qwen_language_model() -> None:
+    model = Qwen2AudioForConditionalGeneration(
+        Qwen2AudioConfig(
+            audio_config={
+                "num_mel_bins": 8,
+                "encoder_layers": 1,
+                "encoder_attention_heads": 4,
+                "encoder_ffn_dim": 64,
+                "d_model": 32,
+                "max_source_positions": 100,
+            },
+            text_config={
+                "vocab_size": 128,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "max_position_embeddings": 128,
+            },
+            audio_token_index=127,
+        )
+    )
+    config = load_config("configs/audio_llm/qwen2_audio_sft_smoke.yaml")
+    config.model.load_in_4bit = False
+    config.training.gradient_checkpointing = False
+    wrapper = SimpleNamespace(model=model)
+
+    _attach_lora(wrapper, config)
+    trainable_names = [
+        name for name, parameter in wrapper.model.named_parameters() if parameter.requires_grad
+    ]
+
+    assert trainable_names
+    assert all("language_model" in name for name in trainable_names)
+    assert all("audio_tower" not in name for name in trainable_names)
