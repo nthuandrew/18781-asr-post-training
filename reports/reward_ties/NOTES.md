@@ -140,3 +140,25 @@ not through the metrics API. The verification record explicitly reports
 `verification_source=uploaded_summary` and `history_verified=false`; no claim is
 made that the time-series API was verified. Local JSONL remains authoritative.
 Six tracking regression tests pass. Cloud execution of this fix is still pending.
+
+## 2026-11-30 — dependency import compatibility
+
+Uploaded-summary verification succeeded in the user's cloud run. The GPU pilot
+then failed during module import on `espnet2.legacy`, before model setup or any
+training updates. This was the first observed GPU-container invocation; its
+reservation remains charged in the conservative ledger (not actual billing).
+Flash Attention's missing-module notice explicitly selects ESPnet's default path
+and was not the fatal exception.
+
+Replaced all four uses of the legacy `pad_list` import with native PyTorch
+`pad_sequence(batch_first=True, padding_value=...)`. This removes the dependency
+on ESPnet's internal legacy module layout. Added a CPU-only check using the same
+training image before W&B probe and GPU launch. It imports the real runner,
+checks integer target padding, and checks float-feature padding and backward
+gradients, then reports resolved package versions. Compilation and local Modal
+app import pass; actual torch/ESPnet execution awaits the cloud CPU check.
+
+Main takeaway: image package installation alone does not establish runtime
+compatibility. Execute runner imports and a small tensor forward/backward on CPU
+before allocating a GPU. Dataset/model initialization and full GPU training
+remain unverified by these import checks.

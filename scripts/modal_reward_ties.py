@@ -66,6 +66,25 @@ for folder in ("experiments", "evaluation", "data_prep"):
     image = image.add_local_dir(ROOT / folder, f"/repo/{folder}", ignore=["__pycache__", "*.pyc"])
 
 
+@app.function(image=image, cpu=2, memory=8192, timeout=180, retries=0)
+def check_dependencies():
+    from importlib.metadata import version
+    import torch
+    from torch.nn.utils.rnn import pad_sequence
+    from experiments.reward_ties import run
+    # Exercise the replacement on integer targets and differentiable features.
+    targets = pad_sequence([torch.tensor([1, 2]), torch.tensor([3])],
+                           batch_first=True, padding_value=-1)
+    assert targets.tolist() == [[1, 2], [3, -1]]
+    features = [torch.ones(2, 3, requires_grad=True), torch.ones(1, 3, requires_grad=True)]
+    padded = pad_sequence(features, batch_first=True, padding_value=0.0)
+    assert tuple(padded.shape) == (2, 2, 3)
+    padded.sum().backward()
+    assert all(torch.equal(t.grad, torch.ones_like(t)) for t in features)
+    return {"imports": "ok", "padding_forward_backward": "ok",
+            "versions": {name: version(name) for name in ("torch", "espnet", "datasets", "wandb")}}
+
+
 @app.function(
     image=image, gpu="A100-40GB", cpu=2, memory=32768,
     volumes={"/artifacts": volume}, secrets=[wandb_secret], timeout=1200, retries=0,
@@ -115,6 +134,7 @@ def main(mode: str = "fallback", seed: int = 13):
     if dirty:
         raise RuntimeError("Commit source changes before launching a reproducible run")
     # No GPU call is made unless online tracking can write and read evidence.
+    print(json.dumps({"dependencies": check_dependencies.remote()}), flush=True)
     connection = check_wandb.remote()
     print(json.dumps({"wandb_connection": connection}), flush=True)
     print(json.dumps(pilot.remote(values, revision), indent=2))

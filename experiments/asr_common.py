@@ -17,7 +17,7 @@ import torch.nn.functional as F
 import yaml
 from datasets import Audio, load_dataset
 from espnet2.bin.s2t_inference import Speech2Text
-from espnet2.legacy.nets.pytorch_backend.nets_utils import pad_list
+from torch.nn.utils.rnn import pad_sequence
 from espnet2.train.preprocessor import S2TPreprocessor
 from tqdm.auto import tqdm
 
@@ -291,7 +291,7 @@ class OWSMModel:
                 )
                 tensors.append(tensor.to(self.device))
             pad_value = 0.0 if tensors[0].is_floating_point() else self.model.ignore_id
-            batch[key] = pad_list(tensors, pad_value)
+            batch[key] = pad_sequence(tensors, batch_first=True, padding_value=pad_value)
             batch[f"{key}_lengths"] = torch.tensor(
                 [tensor.shape[0] for tensor in tensors],
                 device=self.device,
@@ -374,7 +374,7 @@ class OWSMModel:
 
         texts = [item["text"].squeeze(0) for item in encoded_targets]
         text_prevs = [item["text_prev"].squeeze(0) for item in encoded_targets]
-        text_pad = pad_list(texts, self.model.ignore_id)
+        text_pad = pad_sequence(texts, batch_first=True, padding_value=self.model.ignore_id)
 
         encoder_out, encoder_lens = self.model.encode(
             speech_batch["speech"], speech_batch["speech_lengths"]
@@ -391,8 +391,8 @@ class OWSMModel:
         eos = text_pad.new_tensor([self.model.eos])
         decoder_inputs = [torch.cat([sos, text]) for text in texts]
         decoder_targets = [torch.cat([text, eos]) for text in texts]
-        input_pad = pad_list(decoder_inputs, self.model.eos)
-        target_pad = pad_list(decoder_targets, self.model.ignore_id)
+        input_pad = pad_sequence(decoder_inputs, batch_first=True, padding_value=self.model.eos)
+        target_pad = pad_sequence(decoder_targets, batch_first=True, padding_value=self.model.ignore_id)
         input_lengths = torch.tensor(
             [len(item) for item in decoder_inputs], device=self.device, dtype=torch.long
         )
