@@ -7,6 +7,7 @@ This is not a token-level implementation of standard GRPO.
 import argparse
 import copy
 import json
+import math
 import os
 import platform
 import random
@@ -19,7 +20,7 @@ from statistics import mean, pstdev
 
 import torch
 
-from data_prep.text_preprocessing import transform_training_text
+from data_prep.text_preprocessing import inverse_normalize_number_words, transform_training_text
 from evaluation.metrics import compute_format_reward, format_compliance, wer_score
 from experiments.asr_common import (
     ASRDataset, JsonlLogger, OWSMModel, RewardConfig, evaluate, load_yaml,
@@ -48,6 +49,54 @@ def run(values, persist=lambda: None):
     started = time.monotonic()
     set_seed(common.runtime.seed)
     reward_cfg = RewardConfig(**values.get("reward", {}))
+    run_wandb = None
+    if values.get("tracking", {}).get("wandb", False):
+        import wandb
+        tracking_mode = values["tracking"].get("mode", "online")
+        if tracking_mode != "online":
+            raise ValueError("This experiment requires confirmed online W&B tracking")
+        wandb.login(verify=True, timeout=30)
+        run_wandb = wandb.init(
+            project="asr-reward-ties", name=out.name, config=values, mode="online",
+            dir=str(out), settings=wandb.Settings(init_timeout=45),
+        )
+        if run_wandb.offline:
+            raise RuntimeError("W&B fell back to offline mode")
+        (out / "wandb_run.json").write_text(json.dumps({
+            "url": run_wandb.url, "path": run_wandb.path, "mode": "online",
+        }, indent=2))
+        run_wandb.log({"training_started": 1})
+        persist()
+
+    eval_set = ASRDataset(common.dataset, train=False, seed=common.runtime.seed) if values.get("evaluate") else None
+    validation_history = []
+
+    def validate(checkpoint, label, step):
+        metrics = evaluate(common, eval_set, checkpoint, label)
+        rows = [json.loads(line) for line in (out / f"{label}_predictions.jsonl").read_text().splitlines()]
+        if not rows or all(not row["prediction"].strip() for row in rows):
+            raise RuntimeError("Validation produced no nonempty predictions")
+        metrics["number_normalized_wer"] = mean(wer_score(
+            inverse_normalize_number_words(row["reference"]),
+            inverse_normalize_number_words(row["prediction"]),
+        ) for row in rows)
+        if not all(math.isfinite(value) for value in metrics.values()):
+            raise FloatingPointError("Nonfinite validation metrics")
+        record = {"label": label, "update": step, **metrics}
+        validation_history.append(record)
+        (out / "validation.json").write_text(json.dumps(validation_history, indent=2))
+        if run_wandb:
+            run_wandb.log({"update": step, **{f"validation/{key}": value for key, value in metrics.items()}})
+        persist()
+        if len(validation_history) > 1:
+            regression = metrics["number_normalized_wer"] - validation_history[0]["number_normalized_wer"]
+            if regression > cfg.get("max_wer_regression", 0.2):
+                raise RuntimeError(f"Validation WER regressed by {regression:.3f}; stopped for inspection")
+        return metrics
+
+    if eval_set is not None:
+        validate(None, "base", 0)
+    set_seed(common.runtime.seed)
     train_set = ASRDataset(common.dataset, train=True, seed=common.runtime.seed)
     if not len(train_set):
         raise ValueError("Empty training split")
@@ -56,13 +105,6 @@ def run(values, persist=lambda: None):
     if reference is not None:
         reference.requires_grad_(False)
     optimizer = torch.optim.Adam(runner.model.parameters(), lr=cfg["learning_rate"])
-    run_wandb = None
-    if values.get("tracking", {}).get("wandb", False):
-        import wandb
-        run_wandb = wandb.init(
-            project="asr-reward-ties", name=out.name, config=values,
-            mode=os.environ.get("WANDB_MODE", "offline"), dir=str(out),
-        )
     provenance = {
         "python": platform.python_version(), "torch": torch.__version__,
         "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
@@ -131,11 +173,22 @@ def run(values, persist=lambda: None):
                     loss = term if loss is None else loss + term
                     sft_losses.append(float(supervised_loss.detach()))
                 if loss is not None:
+                    if not torch.isfinite(loss).item():
+                        raise FloatingPointError("Nonfinite training loss")
                     (loss / len(pending)).backward()
             if policy_losses or sft_losses:
-                grad = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg["max_grad_norm"])
+                grad = torch.nn.utils.clip_grad_norm_(
+                    runner.model.parameters(), cfg["max_grad_norm"], error_if_nonfinite=True,
+                )
+                if float(grad) == 0:
+                    raise RuntimeError("Zero gradient on an active training batch")
+                # Small samples across parameters confirm that optimizer steps change weights.
+                probes = [(p, p.detach().reshape(-1)[::max(1, p.numel() // 16)][:16].clone())
+                          for p in runner.model.parameters() if p.requires_grad and p.numel()]
                 optimizer.step()
                 updates += 1
+                parameter_delta = sum(float((p.detach().reshape(-1)[::max(1, p.numel() // 16)][:16] - before).abs().sum())
+                                      for p, before in probes)
                 sync()
                 record = {
                     "update": updates, "processed": processed,
@@ -144,13 +197,14 @@ def run(values, persist=lambda: None):
                     "policy_loss": mean(policy_losses) if policy_losses else None,
                     "sft_loss": mean(sft_losses) if sft_losses else None,
                     "kl_proxy": mean(kls) if kls else None,
+                    "parameter_probe_delta_l1": parameter_delta,
                     "grad_norm": float(grad), "update_seconds": time.monotonic() - tick,
                     "elapsed_seconds": time.monotonic() - started,
                 }
                 logs.write(record)
                 print(json.dumps(record), flush=True)
                 if run_wandb:
-                    run_wandb.log({k: v for k, v in record.items() if v is not None}, step=updates)
+                    run_wandb.log({k: v for k, v in record.items() if v is not None})
             pending.clear()
 
         for epoch in range(cfg["epochs"]):
@@ -158,7 +212,7 @@ def run(values, persist=lambda: None):
             random.Random(common.runtime.seed + epoch).shuffle(indices)
             for index in indices:
                 # This is a soft training limit; Modal adds a hard invocation timeout.
-                if time.monotonic() - started >= cfg["max_seconds"]:
+                if time.monotonic() - training_started >= cfg["max_seconds"]:
                     break
                 sample = train_set[index]
                 sync()
@@ -194,30 +248,43 @@ def run(values, persist=lambda: None):
                     update()
                     if processed % cfg["checkpoint_every"] == 0:
                         save(processed, updates)
+                    interval = cfg.get("eval_interval_updates", 0)
+                    if eval_set is not None and interval and updates and updates % interval == 0:
+                        if not validation_history or validation_history[-1]["update"] != updates:
+                            save(processed, updates)
+                            with torch.random.fork_rng(devices=[runner.device] if runner.device.type == "cuda" else []):
+                                validate(out / "checkpoint.pt", f"step_{updates}", updates)
             update()
             save(processed, updates)
-            if time.monotonic() - started >= cfg["max_seconds"]:
+            if time.monotonic() - training_started >= cfg["max_seconds"]:
                 break
     summary = {
         "mode": mode, "processed": processed, "updates": updates,
         "usable_ratio": usable_count / processed if processed and mode != "sft" else None,
         "fallback_count": fallback_count, "training_seconds": time.monotonic() - training_started,
         "elapsed_seconds": time.monotonic() - started,
-        "stopped_by_time": time.monotonic() - started >= cfg["max_seconds"],
+        "stopped_by_time": time.monotonic() - training_started >= cfg["max_seconds"],
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     persist()
     del runner, reference, optimizer
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    if values.get("evaluate", False):
-        eval_set = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
-        summary["evaluation"] = evaluate(common, eval_set, out / "checkpoint.pt", mode)
+    if eval_set is not None:
+        summary["evaluation"] = validate(out / "checkpoint.pt", "final", updates)
+        summary["baseline_evaluation"] = validation_history[0]
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
         persist()
     if run_wandb:
         run_wandb.summary.update(summary)
+        path = run_wandb.path
         run_wandb.finish()
+        remote = wandb.Api(timeout=30).run(path)
+        if remote.summary.get("updates") != updates:
+            raise RuntimeError("W&B final-summary readback failed")
+        if updates and not any(row.get("update") == updates for row in remote.scan_history(keys=["update"])):
+            raise RuntimeError("W&B training-history readback failed")
+        (out / "wandb_verified.json").write_text(json.dumps({"path": path, "updates": updates}))
         persist()
     return summary
 

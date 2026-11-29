@@ -25,6 +25,9 @@ def summarize(root):
             'mean_reward_std': mean(row['reward_std'] for row in samples) if samples else None,
             'elapsed_seconds': summary['elapsed_seconds'],
             'wer': summary.get('evaluation', {}).get('wer'),
+            'number_normalized_wer': summary.get('evaluation', {}).get('number_normalized_wer'),
+            'baseline_number_normalized_wer': summary.get('baseline_evaluation', {}).get('number_normalized_wer'),
+            'wandb_verified': (path.parent / 'wandb_verified.json').exists(),
         })
     return rows
 

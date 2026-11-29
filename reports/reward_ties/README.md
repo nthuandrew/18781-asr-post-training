@@ -16,10 +16,13 @@ python3 scripts/summarize_reward_ties.py ./outputs/reward-ties
 ```
 
 Artifacts per run: `resolved_config.yaml`, `environment.json`, `packages.txt`,
-`samples.jsonl`, `updates.jsonl`, `checkpoint.pt`, `summary.json`, and offline W&B
-files. Preserve the JSONL and checkpoints even if W&B upload is unavailable.
-The pilot intentionally disables evaluation; enable it after checking throughput,
-using the validation split. Final evaluation uses the untouched test split.
+`samples.jsonl`, `updates.jsonl`, `checkpoint.pt`, `summary.json`, and local W&B
+files (online runs). Preserve the JSONL and checkpoints even if W&B upload is unavailable.
+The pilot evaluates 32 fixed validation examples before training, every 8 updates,
+and after training. Predictions and raw/number-normalized WER are retained.
+The test split stays untouched. Nonfinite loss/gradients, zero active-batch gradients,
+empty validation outputs, or >20-point absolute normalized-WER regression stop
+the pilot for inspection; this coarse guard is not a quality guarantee.
 The Modal image is an unvalidated initial environment until its first successful
 build; `packages.txt` captures resolved versions for pinning after the smoke run.
 
@@ -29,8 +32,9 @@ For a local CUDA environment with dependencies installed:
 python3 -m experiments.reward_ties --config configs/reward_ties_pilot.json
 ```
 
-Every output directory must be new; reruns do not overwrite evidence. To upload
-W&B later, authenticate in your own shell and run `wandb sync` on the downloaded
-offline run. No credentials are committed or printed.
+Every output directory must be new; reruns do not overwrite evidence. The launcher reads an existing W&B key from the environment or local netrc and
+passes it through a Modal Secret. A CPU-only probe must write and read back both
+history and summary before a GPU call. Training requires online W&B and verifies
+its final history after finishing. No credentials are committed or printed.
 
 See `NOTES.md` for assumptions, fairness limitations, budget, insights, and takeaways.

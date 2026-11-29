@@ -4,6 +4,8 @@ modal run scripts/modal_reward_ties.py --mode fallback
 """
 
 import json
+import netrc
+import os
 import subprocess
 import time
 import uuid
@@ -14,12 +16,45 @@ import modal
 ROOT = Path(__file__).resolve().parents[1]
 app = modal.App("mira-asr-reward-ties")
 volume = modal.Volume.from_name("mira-asr-reward-ties", create_if_missing=True)
+if modal.is_local():
+    key = os.environ.get("WANDB_API_KEY")
+    if not key:
+        auth = netrc.netrc().authenticators("api.wandb.ai")
+        key = auth[2] if auth else None
+    if not key:
+        raise RuntimeError("W&B credentials are required before launching")
+    wandb_secret = modal.Secret.from_dict({"WANDB_API_KEY": key})
+    del key
+else:
+    wandb_secret = modal.Secret.from_dict({})
+
+tracking_image = modal.Image.debian_slim(python_version="3.11").pip_install("wandb")
+
+
+@app.function(image=tracking_image, secrets=[wandb_secret], timeout=120, retries=0)
+def check_wandb():
+    import wandb
+    wandb.login(verify=True, timeout=30)
+    run = wandb.init(project="asr-reward-ties", job_type="connectivity-check", mode="online",
+                     settings=wandb.Settings(init_timeout=45))
+    path, url = run.path, run.url
+    run.log({"connection_probe": 1})
+    run.summary["connection_verified"] = True
+    run.finish()
+    remote = wandb.Api(timeout=30).run(path)
+    if not remote.summary.get("connection_verified") or not any(
+        row.get("connection_probe") == 1 for row in remote.scan_history(keys=["connection_probe"])
+    ):
+        raise RuntimeError("W&B write/read verification failed")
+    return {"path": path, "url": url, "verified": True}
+
+
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "libsndfile1", "ffmpeg", "build-essential", "cmake")
     .pip_install("torch==2.6.0", "torchaudio==2.6.0", "numpy<2")
     .pip_install("espnet", "espnet_model_zoo", "datasets<4", "soundfile", "jiwer", "pyyaml", "wandb", "sentencepiece")
-    .env({"HF_HOME": "/artifacts/cache/huggingface", "WANDB_MODE": "offline", "PYTHONPATH": "/repo"})
+    .env({"HF_HOME": "/artifacts/cache/huggingface", "WANDB_MODE": "online", "PYTHONPATH": "/repo"})
 )
 for folder in ("experiments", "evaluation", "data_prep"):
     image = image.add_local_dir(ROOT / folder, f"/repo/{folder}", ignore=["__pycache__", "*.pyc"])
@@ -27,7 +62,7 @@ for folder in ("experiments", "evaluation", "data_prep"):
 
 @app.function(
     image=image, gpu="A100-40GB", cpu=2, memory=32768,
-    volumes={"/artifacts": volume}, timeout=1200, retries=0,
+    volumes={"/artifacts": volume}, secrets=[wandb_secret], timeout=1200, retries=0,
     max_containers=1, scaledown_window=2,
 )
 def pilot(values, source_revision):
@@ -52,6 +87,10 @@ def pilot(values, source_revision):
         return {"run_id": run_id, **result}
     except BaseException:
         ledger[-1]["status"] = "failed"
+        import sys
+        wandb = sys.modules.get("wandb")
+        if wandb is not None and wandb.run is not None:
+            wandb.finish(exit_code=1)
         raise
     finally:
         ledger_path.write_text(json.dumps(ledger, indent=2))
@@ -69,4 +108,7 @@ def main(mode: str = "fallback", seed: int = 13):
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip()
     if dirty:
         raise RuntimeError("Commit source changes before launching a reproducible run")
+    # No GPU call is made unless online tracking can write and read evidence.
+    connection = check_wandb.remote()
+    print(json.dumps({"wandb_connection": connection}), flush=True)
     print(json.dumps(pilot.remote(values, revision), indent=2))

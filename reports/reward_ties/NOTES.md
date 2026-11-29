@@ -43,7 +43,7 @@ screening only if throughput permits; use validation for selection; reserve the
 setup and candidate generation, not only optimizer steps. Repeat the best method
 and the strongest control with additional seeds if budget permits.
 
-**Tracking:** flushed JSONL is authoritative; W&B runs offline by default. Save
+**Tracking:** flushed JSONL is authoritative; W&B must connect online, with server-side history and summary readback. Save
 resolved config, package versions, source revision, sample IDs, candidate text,
 reward components, routing, losses, timing, optimizer state and checkpoints.
 Checkpoint state supports inspection; automatic resume is deliberately not added.
@@ -76,3 +76,25 @@ attempt will determine whether cloud execution is possible here.
 - Validation fidelity/style results:
 - Insight supported by this run:
 - Main takeaway and next decision:
+
+## 2026-11-30 (Asia/Shanghai) — online tracking and validation gate
+
+User confirmed local commits are sufficient; no remote branch/push is required.
+Found existing W&B credentials in local netrc (only presence checked; no key logged).
+Configured an ephemeral Modal Secret, CPU-only online W&B write/read probe, and
+online-only training. The final run checks server-side history and summary before
+writing `wandb_verified.json`. JSONL and checkpoints remain separately preserved.
+
+Added fixed 32-example validation at baseline, every 8 updates, and final state.
+Track raw and number-normalized WER, format proxy, predictions, finite gradients,
+and sampled parameter changes. These are smoke/health checks, not evidence of a
+statistically significant improvement. NaN/Inf, zero active gradients, all-empty
+outputs, or >0.20 absolute normalized-WER regression stop the run for inspection.
+
+**Current blocker:** terminal DNS cannot resolve `api.modal.com`, `api.wandb.ai`,
+or `github.com`. Local credential presence and successful app import do not prove
+an online connection. Do not claim a run or W&B URL until remote evidence exists.
+
+**Main takeaway:** validation and real parameter/gradient checks matter more than
+policy-loss magnitude here: with one pass, centered advantages give a near-zero
+scalar policy loss even when its gradient is nonzero.
