@@ -162,3 +162,26 @@ Main takeaway: image package installation alone does not establish runtime
 compatibility. Execute runner imports and a small tensor forward/backward on CPU
 before allocating a GPU. Dataset/model initialization and full GPU training
 remain unverified by these import checks.
+
+## 2026-11-30 — local Modal connection restored
+
+Mac execution resumed with the original repository and credentials. Direct DNS
+still fails, but HTTPS requests through the configured proxy succeed (Modal API
+responds HTTP 415 to a plain GET, and PyPI responds HTTP 200). The original
+Modal 1.6.1 SDK contains proxy support, but python-socks/aiohttp-socks were absent.
+Created an isolated client environment under `outputs/modal-client`, reused the
+existing Modal runtime through a local .pth, and installed those two missing
+proxy dependencies. No global installation or credentials were changed.
+
+`outputs/modal-client/bin/python -m modal app list --json` now succeeds against
+dlm-lab. Previous ASR apps were stopped with zero tasks. Launched app
+ap-kohnjhq8patwktbQqC6lkT directly from this agent; source revision 6d7b1fc.
+CPU imports, integer padding, float-feature padding and backward checks pass.
+Resolved cloud versions: torch 2.6.0, ESPnet 202511, datasets 3.6.0, W&B 0.31.2.
+Live launcher output is saved at `outputs/modal-pilot-live.log`.
+The prior failed GPU-import run reserved $2 in the ledger; this is a conservative
+reservation, not a measured cloud charge.
+
+Main takeaway: direct socket DNS failure alone was an inadequate networking
+check in a proxy-only environment. Check an actual HTTPS request and install the
+SDK's proxy extras before classifying the service as unreachable.
