@@ -1,0 +1,25 @@
+model:
+  name: Qwen/Qwen2-Audio-7B-Instruct
+  dtype: bfloat16
+  load_in_4bit: true
+  freeze_audio_encoder: true
+
+dataset:
+  path: google/fleurs
+  subset: en_us
+  split: train
+  audio_column: audio
+  text_column: transcription
+  example_index: 0
+
+task:
+  instruction: Transcribe the speech exactly. Do not add explanations.
+  contrast_instruction: Transcribe the speech using readable punctuation and digits for numbers.
+
+generation:
+  max_new_tokens: 128
+  do_sample: false
+
+runtime:
+  device: cuda
+  seed: 13

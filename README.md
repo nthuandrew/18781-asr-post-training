@@ -68,3 +68,21 @@ the `training` section; DPO and GRPO reward weights stay in `reward`.
 Each run writes its checkpoint, resolved config, per-example JSONL predictions,
 and `comparison.json` below the configured `runtime.output_dir`.  The defaults
 are smoke tests rather than statistically meaningful training budgets.
+
+## Audio LLM research track
+
+The `research/audio-llm-rl` track extends the OWSM experiments to
+instruction-conditioned audio language models. Its first backend is
+`Qwen/Qwen2-Audio-7B-Instruct`, with a model-agnostic interface for generation,
+assistant-only SFT loss, and response-only sequence log-probabilities.
+
+The research questions, reward contract, anti-shortcut ablations, and staged
+implementation plan are documented in
+[`docs/audio_llm_rl_plan.md`](docs/audio_llm_rl_plan.md). The initial GPU smoke
+test is intentionally separate from unit tests because it downloads a 7B model:
+
+```bash
+.venv/bin/python -m pip install -r requirements-audio-llm.txt
+.venv/bin/python scripts/qwen2_audio_smoke.py \
+  --config configs/audio_llm/qwen2_audio_smoke.yaml
+```

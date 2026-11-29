@@ -1,0 +1,7 @@
+-r requirements.txt
+
+# Qwen2-Audio QLoRA research track. Kept separate from the ESPnet environment.
+# The wrapper relies on processor-side expansion of audio placeholder tokens.
+transformers>=5.0.0
+peft>=0.13.0
+bitsandbytes>=0.43.0

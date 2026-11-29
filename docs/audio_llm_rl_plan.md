@@ -1,0 +1,128 @@
+# RL for Instruction-Conditioned Audio LLMs
+
+## Research objective
+
+Determine whether DPO or GRPO can improve instruction-conditioned speech
+transcription without weakening acoustic grounding. The central question is not
+only whether aggregate scores improve, but whether the improvement comes from
+listening to the audio rather than learning output templates or text-only
+shortcuts.
+
+The initial model is `Qwen/Qwen2-Audio-7B-Instruct`. The implementation remains
+model-agnostic so a later experiment can substitute Qwen2.5-Omni or another
+audio-conditioned causal LM.
+
+## Research questions
+
+1. Does RL improve compliance with per-example transcription instructions over
+   the base and SFT models at matched WER?
+2. Does RL improve preservation of names and numbers while reducing unsupported
+   insertions?
+3. Are improvements causally dependent on the supplied audio?
+4. How do DPO and GRPO differ in stability, reward diversity, and generalization
+   to unseen instructions?
+
+## Experimental conditions
+
+All methods use the same audio, instruction templates, train/evaluation split,
+LoRA capacity, and evaluation pipeline:
+
+| Condition | Purpose |
+|---|---|
+| Base | Zero-shot instruction-following baseline |
+| SFT | Supervised adaptation baseline |
+| DPO | Offline preference optimization |
+| GRPO | Online reward optimization |
+
+Each audio example should appear under multiple instructions, including
+verbatim transcription, filler removal, display-form numbers, entity
+preservation, readable punctuation, and structured output. This prevents task
+identity from being inferred only from the dataset.
+
+## Data contract
+
+The canonical record is implemented by
+`data_prep.instruction_dataset.AudioInstructionExample`:
+
+```text
+id, audio, instruction, response, reference, task_type, entities, metadata
+```
+
+- `reference` is the acoustically faithful lexical transcript.
+- `response` is the instruction-conditioned target.
+- `task_type` selects the instruction-specific evaluator.
+- `entities` contains names/numbers that must be preserved when applicable.
+
+For DPO, chosen and rejected responses must share the same audio and
+instruction. Pair construction should isolate controlled errors: wrong style,
+entity substitution, unsupported insertion, or failure to follow the requested
+schema. Pairs should not reduce to lower-WER versus higher-WER examples only.
+
+## Reward design
+
+The reward is instruction-dependent:
+
+```text
+reward = acoustic_fidelity
+       + instruction_weight * instruction_compliance
+       + entity_weight * entity_f1
+       - hallucination_weight * unsupported_content
+```
+
+Acoustic fidelity is a gate: candidates above a configured WER/CER threshold
+receive a large negative reward regardless of style compliance. Continuous
+component scores are preferred over binary checks so GRPO groups retain reward
+variance late in training.
+
+The hallucination component must include WER insertions, unsupported entity
+rate, and false transcription on silence. Reference-token miss alone only
+measures missing unique tokens and cannot detect added content.
+
+## Anti-shortcut evaluation
+
+Every trained model is evaluated under:
+
+- correct audio and instruction;
+- shuffled audio with the original instruction;
+- muted audio;
+- text-only input where supported;
+- unchanged audio with a conflicting instruction;
+- entity/number counterfactual audio pairs.
+
+A model that retains task accuracy after audio removal is following language or
+format priors rather than demonstrating stronger acoustic grounding.
+
+Primary metrics are WER/CER, instruction compliance, entity precision/recall/F1,
+WER insertion rate, unsupported entity rate, silence false-positive rate,
+schema validity, and performance drop under audio ablation.
+
+## Implementation phases
+
+1. **Interface and smoke test:** Qwen2-Audio generation, assistant-only SFT loss,
+   and response-only sequence log-probabilities.
+2. **Data and evaluation:** multi-instruction records, controlled DPO pairs,
+   instruction metrics, and audio-ablation evaluation.
+3. **QLoRA SFT:** freeze the audio tower and train language-model adapters;
+   optionally unfreeze the multimodal projector in a separate ablation.
+4. **DPO:** use adapter-off frozen base behavior as the reference and audit each
+   preference-pair category separately.
+5. **GRPO:** begin with 4--8 generations per prompt, log reward components and
+   unique reward counts, and scale only if reward variance remains useful.
+6. **Final comparison:** Base/SFT/DPO/GRPO with paired confidence intervals and
+   the complete anti-shortcut matrix.
+
+## First milestone acceptance criteria
+
+- No Qwen checkpoint is downloaded during unit tests.
+- Prompt/audio tokens are excluded from SFT and preference log-probabilities.
+- Candidate scores remain differentiable for DPO/GRPO.
+- The smoke command reports generation, target loss, and two candidate scores.
+- Existing OWSM tests continue to pass unchanged.
+
+Smoke command after installing the optional environment:
+
+```bash
+.venv/bin/python -m pip install -r requirements-audio-llm.txt
+.venv/bin/python scripts/qwen2_audio_smoke.py \
+  --config configs/audio_llm/qwen2_audio_smoke.yaml
+```
