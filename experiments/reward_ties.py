@@ -119,7 +119,12 @@ def run(values, persist=lambda: None):
         if runner.device.type == "cuda":
             torch.cuda.synchronize()
 
+    last_saved = None
+
     def save(processed, updates):
+        nonlocal last_saved
+        if last_saved == (processed, updates):
+            return
         tick = time.monotonic()
         temporary = out / "checkpoint.tmp"
         torch.save({
@@ -130,6 +135,7 @@ def run(values, persist=lambda: None):
         }, temporary)
         temporary.replace(out / "checkpoint.pt")
         persist()
+        last_saved = (processed, updates)
         record = {"processed": processed, "update": updates,
                   "checkpoint_seconds": time.monotonic() - tick,
                   "checkpoint_bytes": (out / "checkpoint.pt").stat().st_size}
