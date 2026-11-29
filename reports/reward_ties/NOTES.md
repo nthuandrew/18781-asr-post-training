@@ -128,3 +128,15 @@ missing-history failure, and safe API-error reporting). Cloud retry is pending.
 Main takeaway: the cloud credentials and upload path already work. The failed
 readback gate does not show that W&B upload failed, and the GPU trainer has not
 yet been exercised by this invocation.
+
+Second cloud probe (23u3fyqx) authenticated and synced successfully, but all five
+public API queries returned no `connection_verified` summary field without an
+API exception. This rules out a transient one-query-only failure; it does not
+identify the backend cause. SDK source review confirms Summary.get is valid.
+Added independent download/readback of the uploaded `wandb-summary.json`, requiring
+both the explicit summary value and the auto-summary value of the logged history
+probe. This permits progress when persisted metrics are readable as files but
+not through the metrics API. The verification record explicitly reports
+`verification_source=uploaded_summary` and `history_verified=false`; no claim is
+made that the time-series API was verified. Local JSONL remains authoritative.
+Six tracking regression tests pass. Cloud execution of this fix is still pending.
