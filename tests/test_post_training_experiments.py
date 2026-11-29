@@ -1,9 +1,17 @@
 import torch
 
 from evaluation.metrics import compute_format_reward, format_compliance
-from experiments.asr_common import aggregate_metrics, parse_common_config
+from experiments.asr_common import (
+    aggregate_metrics,
+    parse_common_config,
+    resolve_training_steps,
+)
 from experiments.dpo import dpo_loss, select_preference_pair
 from experiments.grpo import group_advantages
+from data_prep.text_preprocessing import (
+    format_sft_target_v1,
+    inverse_normalize_number_words,
+)
 
 
 def test_dataset_is_selected_from_config() -> None:
@@ -33,6 +41,10 @@ def test_group_advantages_handle_identical_rewards() -> None:
     assert group_advantages([0.5, 0.5]) == [0.0, 0.0]
 
 
+def test_epochs_resolve_to_complete_dataset_passes() -> None:
+    assert resolve_training_steps(steps=None, epochs=3, dataset_size=2602) == 7806
+
+
 def test_dpo_loss_decreases_when_policy_preference_margin_improves() -> None:
     reference = torch.tensor([-2.0, -2.0])
     baseline_loss, _ = dpo_loss(torch.tensor([-2.0, -2.0]), reference, beta=0.1)
@@ -49,8 +61,41 @@ def test_select_preference_pair_rejects_reward_tie() -> None:
     assert select_preference_pair(["first", "second"], [0.5, 0.5]) is None
 
 
+def test_select_preference_pair_applies_margin_and_wer_gates() -> None:
+    hypotheses = ["best", "worst"]
+    assert (
+        select_preference_pair(
+            hypotheses,
+            [0.6, 0.55],
+            wers=[0.1, 0.2],
+            min_reward_margin=0.1,
+            max_chosen_wer=0.15,
+        )
+        is None
+    )
+    assert (
+        select_preference_pair(
+            hypotheses,
+            [0.8, 0.5],
+            wers=[0.2, 0.3],
+            min_reward_margin=0.1,
+            max_chosen_wer=0.15,
+        )
+        is None
+    )
+
+
 def test_format_compliance_observes_original_punctuation() -> None:
     assert format_compliance("Hello world 2.") > format_compliance("hello world two")
+
+
+def test_format_compliance_ignores_initial_capitalization() -> None:
+    assert format_compliance("Hello world.") == format_compliance("hello world.")
+
+
+def test_format_compliance_counts_comma_as_punctuation() -> None:
+    assert format_compliance("hello, world") > format_compliance("hello world")
+    assert format_compliance("hello, world.") == format_compliance("hello world.")
 
 
 def test_wer_tolerance_is_a_free_window() -> None:
@@ -69,3 +114,25 @@ def test_aggregate_metrics() -> None:
         ]
     )
     assert summary == {"wer": 0.5, "format_compliance": 0.5, "harmful_edit_rate": 0.5}
+
+
+def test_sft_target_preprocessing_preserves_words_around_numbers() -> None:
+    text = "prides include one to three males and as many as thirty females"
+    assert format_sft_target_v1(text) == (
+        "prides include 1 to 3 males and as many as 30 females."
+    )
+
+
+def test_sft_target_preprocessing_handles_years_and_ordinals() -> None:
+    assert inverse_normalize_number_words("in the twentieth century") == (
+        "in the 20th century"
+    )
+    assert inverse_normalize_number_words("on fifteen august nineteen forty") == (
+        "on 15 august 1940"
+    )
+
+
+def test_sft_target_preprocessing_keeps_existing_numeric_entities() -> None:
+    assert format_sft_target_v1("compatible with 802.11a and 32%") == (
+        "compatible with 802.11a and 32%."
+    )

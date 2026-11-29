@@ -19,7 +19,9 @@ from datasets import Audio, load_dataset
 from espnet2.bin.s2t_inference import Speech2Text
 from espnet2.legacy.nets.pytorch_backend.nets_utils import pad_list
 from espnet2.train.preprocessor import S2TPreprocessor
+from tqdm.auto import tqdm
 
+from data_prep.text_preprocessing import transform_training_text
 from evaluation.metrics import compute_metrics
 
 
@@ -43,6 +45,7 @@ class DatasetConfig:
     train_examples: int | None = 16
     eval_examples: int | None = 16
     selection: str = "head"
+    train_text_transform: str = "none"
 
 
 @dataclass
@@ -67,6 +70,29 @@ class CommonConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+class JsonlLogger:
+    """Write crash-resilient, line-delimited training diagnostics."""
+
+    def __init__(self, output_dir: str | Path, filename: str) -> None:
+        destination = Path(output_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        self.path = destination / filename
+        self.handle = self.path.open("w", encoding="utf-8")
+
+    def write(self, record: dict[str, Any]) -> None:
+        self.handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self.handle.flush()
+
+    def close(self) -> None:
+        self.handle.close()
+
+    def __enter__(self) -> JsonlLogger:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
@@ -101,6 +127,23 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def resolve_training_steps(
+    *, steps: int | None, epochs: int | None, dataset_size: int
+) -> int:
+    """Resolve either an explicit step budget or a whole-dataset epoch budget."""
+    if steps is not None and epochs is not None:
+        raise ValueError("Set only one of training.steps or training.epochs")
+    if steps is not None:
+        if steps <= 0:
+            raise ValueError("training.steps must be positive")
+        return int(steps)
+    if epochs is not None:
+        if epochs <= 0:
+            raise ValueError("training.epochs must be positive")
+        return int(epochs) * int(dataset_size)
+    raise ValueError("Set training.steps or training.epochs")
+
+
 def aggregate_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
     if not rows:
         return {"wer": math.nan, "format_compliance": math.nan, "harmful_edit_rate": math.nan}
@@ -126,6 +169,7 @@ class ASRDataset:
             dataset = dataset.select(range(min(int(limit), len(dataset))))
         self.dataset = dataset.cast_column(config.audio_column, Audio(decode=False))
         self.config = config
+        self.train = train
 
     def __len__(self) -> int:
         return len(self.dataset)
@@ -146,10 +190,17 @@ class ASRDataset:
                 f"Expected {self.config.sampling_rate} Hz audio, got {sample_rate}; "
                 "resampling is not implemented in this adapter"
             )
+        raw_reference = str(row[self.config.text_column]).strip()
+        reference = (
+            transform_training_text(raw_reference, self.config.train_text_transform)
+            if self.train
+            else raw_reference
+        )
         return {
             "id": str(row.get(self.config.id_column, index)),
             "speech": np.asarray(speech, dtype=np.float32),
-            "reference": str(row[self.config.text_column]).strip(),
+            "reference": reference,
+            "raw_reference": raw_reference,
         }
 
 
@@ -208,6 +259,46 @@ class OWSMModel:
             batch[f"{key}_lengths"] = torch.tensor([tensor.shape[0]], device=self.device)
         return batch
 
+    def preprocess_batch(
+        self,
+        samples: Sequence[dict[str, Any]],
+        targets: Sequence[str] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Preprocess and pad multiple examples into one true model batch."""
+        if not samples:
+            raise ValueError("Cannot preprocess an empty batch")
+        if targets is not None and len(targets) != len(samples):
+            raise ValueError("targets must have the same length as samples")
+
+        encoded_rows: list[dict[str, Any]] = []
+        for index, sample in enumerate(samples):
+            target = None if targets is None else targets[index]
+            encoded_rows.append(
+                self.preprocessor(
+                    str(sample.get("id", index)), self.raw_example(sample, target)
+                )
+            )
+
+        batch: dict[str, torch.Tensor] = {}
+        for key in encoded_rows[0]:
+            tensors: list[torch.Tensor] = []
+            for row in encoded_rows:
+                value = row[key]
+                tensor = (
+                    torch.from_numpy(value)
+                    if isinstance(value, np.ndarray)
+                    else torch.as_tensor(value)
+                )
+                tensors.append(tensor.to(self.device))
+            pad_value = 0.0 if tensors[0].is_floating_point() else self.model.ignore_id
+            batch[key] = pad_list(tensors, pad_value)
+            batch[f"{key}_lengths"] = torch.tensor(
+                [tensor.shape[0] for tensor in tensors],
+                device=self.device,
+                dtype=torch.long,
+            )
+        return batch
+
     def generate(self, speech: np.ndarray) -> list[str]:
         self.model.eval()
         with torch.inference_mode():
@@ -225,6 +316,21 @@ class OWSMModel:
         loss, _, _ = self.model(**self.preprocess(sample))
         return loss
 
+    def sft_loss_batch(
+        self, samples: Sequence[dict[str, Any]]
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Compute one vectorized SFT forward pass for a padded sample batch."""
+        self.model.train()
+        loss, stats, _ = self.model(**self.preprocess_batch(samples))
+        scalar_stats: dict[str, float] = {}
+        for key, value in (stats or {}).items():
+            if value is None:
+                continue
+            tensor = value.detach()
+            if tensor.numel() == 1:
+                scalar_stats[key] = float(tensor.cpu())
+        return loss, scalar_stats
+
     def sequence_log_probs(
         self,
         sample: dict[str, Any],
@@ -235,18 +341,51 @@ class OWSMModel:
         """Return teacher-forced sequence log-probabilities for hypotheses."""
         if not hypotheses:
             return torch.empty(0, device=self.device)
-        encoded = [self.preprocess(sample, hypothesis) for hypothesis in hypotheses]
-        texts = [item["text"].squeeze(0) for item in encoded]
-        text_prevs = [item["text_prev"].squeeze(0) for item in encoded]
+        return self.batch_sequence_log_probs(
+            [sample], [hypotheses], length_normalize=length_normalize
+        )[0]
+
+    def batch_sequence_log_probs(
+        self,
+        samples: Sequence[dict[str, Any]],
+        hypotheses_per_sample: Sequence[Sequence[str]],
+        *,
+        length_normalize: bool,
+    ) -> list[torch.Tensor]:
+        """Score hypotheses for multiple utterances in one encoder/decoder pass."""
+        if not samples:
+            return []
+        if len(samples) != len(hypotheses_per_sample):
+            raise ValueError("Each sample must have one hypothesis group")
+        if any(not hypotheses for hypotheses in hypotheses_per_sample):
+            raise ValueError("Hypothesis groups must not be empty")
+
+        speech_batch = self.preprocess_batch(samples)
+        encoded_targets: list[dict[str, torch.Tensor]] = []
+        group_indices: list[int] = []
+        group_sizes: list[int] = []
+        for group_index, (sample, hypotheses) in enumerate(
+            zip(samples, hypotheses_per_sample)
+        ):
+            group_sizes.append(len(hypotheses))
+            for hypothesis in hypotheses:
+                encoded_targets.append(self.preprocess(sample, hypothesis))
+                group_indices.append(group_index)
+
+        texts = [item["text"].squeeze(0) for item in encoded_targets]
+        text_prevs = [item["text_prev"].squeeze(0) for item in encoded_targets]
         text_pad = pad_list(texts, self.model.ignore_id)
 
         encoder_out, encoder_lens = self.model.encode(
-            encoded[0]["speech"], encoded[0]["speech_lengths"]
+            speech_batch["speech"], speech_batch["speech_lengths"]
         )
         if isinstance(encoder_out, tuple):
             encoder_out = encoder_out[0]
-        encoder_out = encoder_out.expand(len(hypotheses), -1, -1)
-        encoder_lens = encoder_lens.expand(len(hypotheses))
+        encoder_indices = torch.tensor(
+            group_indices, device=self.device, dtype=torch.long
+        )
+        encoder_out = encoder_out.index_select(0, encoder_indices)
+        encoder_lens = encoder_lens.index_select(0, encoder_indices)
 
         sos = text_pad.new_tensor([self.model.sos])
         eos = text_pad.new_tensor([self.model.eos])
@@ -269,7 +408,7 @@ class OWSMModel:
         sequence_log_probs = (token_log_probs * mask).sum(dim=1)
         if length_normalize:
             sequence_log_probs = sequence_log_probs / mask.sum(dim=1).clamp_min(1)
-        return sequence_log_probs
+        return list(sequence_log_probs.split(group_sizes))
 
 
 def evaluate(
@@ -287,7 +426,13 @@ def evaluate(
     prediction_path = Path(common.runtime.output_dir) / f"{name}_predictions.jsonl"
     prediction_path.parent.mkdir(parents=True, exist_ok=True)
     with prediction_path.open("w", encoding="utf-8") as handle:
-        for index in range(len(eval_set)):
+        progress = tqdm(
+            range(len(eval_set)),
+            desc=f"{name} eval",
+            unit="sample",
+            dynamic_ncols=True,
+        )
+        for index in progress:
             sample = eval_set[index]
             hypotheses = runner.generate(sample["speech"])
             prediction = hypotheses[0] if hypotheses else ""
@@ -300,7 +445,7 @@ def evaluate(
             }
             rows.append(row)
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-            print(f"[{name} eval {index + 1}/{len(eval_set)}] WER={metrics['wer']:.3f}")
+            progress.set_postfix(wer=f"{metrics['wer']:.3f}")
     summary = aggregate_metrics(rows)
     del runner
     torch.cuda.empty_cache()
