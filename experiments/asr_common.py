@@ -13,6 +13,7 @@ from typing import Any, Sequence
 import numpy as np
 import soundfile
 import torch
+import torch.utils.checkpoint
 import torch.nn.functional as F
 import yaml
 from datasets import Audio, load_dataset

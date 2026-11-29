@@ -185,3 +185,5 @@ reservation, not a measured cloud charge.
 Main takeaway: direct socket DNS failure alone was an inadequate networking
 check in a proxy-only environment. Check an actual HTTPS request and install the
 SDK's proxy extras before classifying the service as unreachable.
+
+First agent-controlled GPU run 4rqhq1sh passed data/model loading and W&B uploaded-summary verification. Baseline forward then exposed ESPnet accessing torch.utils.checkpoint without importing the submodule. Added its explicit import before constructing the model; no optimizer updates occurred in that failed run. Cached FLEURS and OWSM assets remain on the Volume for reuse.
