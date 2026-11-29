@@ -1,0 +1,6 @@
+{
+  "python": "3.11.12",
+  "torch": "2.6.0+cu124",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "source_tree": "cdc8efc973f41b4bdf2f881b9eea794f09c1e172"
+}

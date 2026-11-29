@@ -1,0 +1,42 @@
+[
+  {
+    "label": "base",
+    "update": 0,
+    "wer": 0.16216492790898407,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.1467548694869204,
+    "number_normalized_wer": 0.15903992790898408
+  },
+  {
+    "label": "step_8",
+    "update": 8,
+    "wer": 0.1650109100518412,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.14795679256384348,
+    "number_normalized_wer": 0.16188591005184122
+  },
+  {
+    "label": "step_16",
+    "update": 16,
+    "wer": 0.16411805290898407,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.1467548694869204,
+    "number_normalized_wer": 0.16099305290898408
+  },
+  {
+    "label": "step_24",
+    "update": 24,
+    "wer": 0.16462028505184123,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.14795679256384348,
+    "number_normalized_wer": 0.16149528505184121
+  },
+  {
+    "label": "final",
+    "update": 26,
+    "wer": 0.16462028505184123,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.14795679256384348,
+    "number_normalized_wer": 0.15926314219469836
+  }
+]
