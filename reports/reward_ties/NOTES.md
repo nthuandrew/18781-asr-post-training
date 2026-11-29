@@ -77,7 +77,7 @@ attempt will determine whether cloud execution is possible here.
 - Insight supported by this run:
 - Main takeaway and next decision:
 
-## 2026-11-30 (Asia/Shanghai) — online tracking and validation gate
+## 2026-11-29 (Asia/Shanghai) — online tracking and validation gate
 
 User confirmed local commits are sufficient; no remote branch/push is required.
 Found existing W&B credentials in local netrc (only presence checked; no key logged).
@@ -98,3 +98,12 @@ an online connection. Do not claim a run or W&B URL until remote evidence exists
 **Main takeaway:** validation and real parameter/gradient checks matter more than
 policy-loss magnitude here: with one pass, centered advantages give a near-zero
 scalar policy loss even when its gradient is nonzero.
+
+Execution check outcome: both `modal app list --json` and the bounded pilot launcher
+failed to complete a connection within 20 seconds and the local clients were
+terminated. Neither produced an application ID, W&B URL, or training metrics.
+Actual cloud status/spend remains unverified, so inspect it before retrying after
+network restoration. Raw client logs are in `outputs/launch_checks/` (git-ignored).
+Seven routing tests, source compilation, Modal definition import, and a synthetic
+artifact-summary check pass locally. No GPU forward/backward or real validation
+run has been verified; these local checks are not a substitute for the pilot.
