@@ -187,3 +187,17 @@ check in a proxy-only environment. Check an actual HTTPS request and install the
 SDK's proxy extras before classifying the service as unreachable.
 
 First agent-controlled GPU run 4rqhq1sh passed data/model loading and W&B uploaded-summary verification. Baseline forward then exposed ESPnet accessing torch.utils.checkpoint without importing the submodule. Added its explicit import before constructing the model; no optimizer updates occurred in that failed run. Cached FLEURS and OWSM assets remain on the Volume for reuse.
+
+Pilot av4wtnih has produced finite nonzero gradients and nonzero sampled parameter
+changes on both informative-group and supervised-fallback updates. Its first
+checkpoint was confirmed on the persistent Volume (1,223,686,952 bytes), alongside
+sample/update JSONL and baseline predictions. No method-improvement conclusion is
+supported by this health check alone.
+
+A practical bottleneck appeared: full model+Adam checkpoints are ~1.22 GB, and
+saving/committing them every eight attempted samples pauses the loop for tens of
+seconds. The original scheduling also saved twice when periodic validation and
+checkpoint cadence coincided. For subsequent runs, save once for either event,
+use 32-sample checkpoint cadence and 16-update validation cadence, and explicitly
+log checkpoint bytes/time. The in-flight pilot keeps its original configuration;
+all later matched controls must use the same revised schedule for fair timing.

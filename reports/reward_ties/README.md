@@ -18,7 +18,7 @@ python3 scripts/summarize_reward_ties.py ./outputs/reward-ties
 Artifacts per run: `resolved_config.yaml`, `environment.json`, `packages.txt`,
 `samples.jsonl`, `updates.jsonl`, `checkpoint.pt`, `summary.json`, and local W&B
 files (online runs). Preserve the JSONL and checkpoints even if W&B upload is unavailable.
-The pilot evaluates 32 fixed validation examples before training, every 8 updates,
+The pilot evaluates 32 fixed validation examples before training, every 16 updates,
 and after training. Predictions and raw/number-normalized WER are retained.
 The test split stays untouched. Nonfinite loss/gradients, zero active-batch gradients,
 empty validation outputs, or >20-point absolute normalized-WER regression stop

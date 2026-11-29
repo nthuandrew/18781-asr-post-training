@@ -120,6 +120,7 @@ def run(values, persist=lambda: None):
             torch.cuda.synchronize()
 
     def save(processed, updates):
+        tick = time.monotonic()
         temporary = out / "checkpoint.tmp"
         torch.save({
             "state_dict": runner.model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -129,6 +130,13 @@ def run(values, persist=lambda: None):
         }, temporary)
         temporary.replace(out / "checkpoint.pt")
         persist()
+        record = {"processed": processed, "update": updates,
+                  "checkpoint_seconds": time.monotonic() - tick,
+                  "checkpoint_bytes": (out / "checkpoint.pt").stat().st_size}
+        with (out / "checkpoints.jsonl").open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+        if run_wandb:
+            run_wandb.log(record)
 
     processed = usable_count = updates = fallback_count = 0
     pending = []
@@ -247,14 +255,14 @@ def run(values, persist=lambda: None):
                 pending.append((sample, hypotheses, rewards, rl_weight, supervised_weight))
                 if len(pending) == cfg["batch_size"]:
                     update()
-                    if processed % cfg["checkpoint_every"] == 0:
-                        save(processed, updates)
                     interval = cfg.get("eval_interval_updates", 0)
-                    if eval_set is not None and interval and updates and updates % interval == 0:
-                        if not validation_history or validation_history[-1]["update"] != updates:
-                            save(processed, updates)
-                            with torch.random.fork_rng(devices=[runner.device] if runner.device.type == "cuda" else []):
-                                validate(out / "checkpoint.pt", f"step_{updates}", updates)
+                    eval_due = (eval_set is not None and interval and updates and updates % interval == 0
+                                and validation_history[-1]["update"] != updates)
+                    if processed % cfg["checkpoint_every"] == 0 or eval_due:
+                        save(processed, updates)
+                    if eval_due:
+                        with torch.random.fork_rng(devices=[runner.device] if runner.device.type == "cuda" else []):
+                            validate(out / "checkpoint.pt", f"step_{updates}", updates)
             update()
             save(processed, updates)
             if time.monotonic() - training_started >= cfg["max_seconds"]:
