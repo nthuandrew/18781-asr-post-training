@@ -237,6 +237,7 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                     wer_weight=config.reward.wer_weight,
                     wer_tolerance=config.reward.wer_tolerance,
                     number_weight=config.reward.number_weight,
+                    entity_weight=config.reward.entity_weight,
                     punctuation_weight=config.reward.punctuation_weight,
                     disfluency_weight=config.reward.disfluency_weight,
                     edit_error_weight=config.reward.edit_error_weight,

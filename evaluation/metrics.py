@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import Dict
 
+import spacy
 from data_prep.text_preprocessing import inverse_normalize_number_words
 
 try:
@@ -22,6 +23,48 @@ def _normalize_text(text: str) -> str:
 _DISFLUENCY_RE = re.compile(r"\b(?:um|uh|erm|mm|you\s+know)\b", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"(?<![a-z])\d+(?:[.,]\d+)*(?:st|nd|rd|th)?%?\b", re.IGNORECASE)
 _PUNCTUATION = ",;:.!?"
+_ENTITY_LABELS = {
+    "PERSON", "FAC", "ORG", "GPE", "LOC", "PRODUCT", "EVENT",
+    "WORK_OF_ART", "LAW", "LANGUAGE",
+}
+_NER = None
+
+
+def _ner_pipeline():
+    global _NER
+    if _NER is None:
+        try:
+            _NER = spacy.load("en_core_web_sm", disable=["parser", "lemmatizer"])
+        except OSError as error:
+            raise RuntimeError(
+                "Entity rewards require en_core_web_sm. Install it with: "
+                "python -m spacy download en_core_web_sm"
+            ) from error
+    return _NER
+
+
+def extract_entities(text: str) -> list[tuple[str, str]]:
+    """Extract non-numeric named entities as normalized text and labels."""
+    document = _ner_pipeline()(text or "")
+    return [
+        (_normalize_text(entity.text), entity.label_)
+        for entity in document.ents
+        if entity.label_ in _ENTITY_LABELS and _normalize_text(entity.text)
+    ]
+
+
+def entity_preservation_score(reference: str, prediction: str) -> float:
+    """Score exact preservation of reference named entities using entity F1."""
+    reference_entities = Counter(extract_entities(reference))
+    prediction_entities = Counter(extract_entities(prediction))
+    if not reference_entities:
+        return 1.0
+    overlap = sum((reference_entities & prediction_entities).values())
+    precision = overlap / max(sum(prediction_entities.values()), 1)
+    recall = overlap / sum(reference_entities.values())
+    if precision + recall == 0.0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
 
 
 def _canonical_tokens(text: str) -> list[str]:
@@ -162,6 +205,7 @@ def reference_aware_reward_components(reference: str, prediction: str) -> dict[s
     )
     return {
         "number_score": number_alignment_score(reference, prediction),
+        "entity_score": entity_preservation_score(reference, prediction),
         "punctuation_score": punctuation_alignment_score(reference, prediction),
         "disfluency_score": disfluency_removal_score(reference, prediction),
         "edit_error_score": 1.0 - edit_error_rate,
@@ -178,6 +222,7 @@ def compute_reference_aware_reward_details(
     wer_weight: float = 1.5,
     wer_tolerance: float = 0.0,
     number_weight: float = 0.25,
+    entity_weight: float = 0.25,
     punctuation_weight: float = 0.25,
     disfluency_weight: float = 0.25,
     edit_error_weight: float = 0.25,
@@ -186,6 +231,7 @@ def compute_reference_aware_reward_details(
     components = reference_aware_reward_components(reference, hypothesis)
     weights = {
         "number_score": number_weight,
+        "entity_score": entity_weight,
         "punctuation_score": punctuation_weight,
         "disfluency_score": disfluency_weight,
         "edit_error_score": edit_error_weight,
@@ -220,6 +266,7 @@ def compute_reference_aware_reward(
     wer_weight: float = 1.5,
     wer_tolerance: float = 0.0,
     number_weight: float = 0.25,
+    entity_weight: float = 0.25,
     punctuation_weight: float = 0.25,
     disfluency_weight: float = 0.25,
     edit_error_weight: float = 0.25,
@@ -232,6 +279,7 @@ def compute_reference_aware_reward(
         wer_weight=wer_weight,
         wer_tolerance=wer_tolerance,
         number_weight=number_weight,
+        entity_weight=entity_weight,
         punctuation_weight=punctuation_weight,
         disfluency_weight=disfluency_weight,
         edit_error_weight=edit_error_weight,

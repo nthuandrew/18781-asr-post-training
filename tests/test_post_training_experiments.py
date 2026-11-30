@@ -5,6 +5,7 @@ from evaluation.metrics import (
     compute_reference_aware_reward,
     compute_reference_aware_reward_details,
     disfluency_removal_score,
+    entity_preservation_score,
     edit_error_counts,
     format_compliance,
     number_alignment_score,
@@ -127,6 +128,17 @@ def test_number_alignment_penalizes_wrong_or_extra_numbers() -> None:
     reference = "The meeting is tomorrow."
     assert number_alignment_score(reference, "The meeting is 999 tomorrow.") == 0.0
     assert number_alignment_score("The meeting is at thirty five.", "The meeting is at 99.") == 0.0
+
+
+def test_entity_preservation_score_matches_named_entities() -> None:
+    assert entity_preservation_score(
+        "Arthur Guinness visited Dublin.",
+        "Arthur Guinness visited Dublin.",
+    ) == 1.0
+    assert entity_preservation_score(
+        "Arthur Guinness visited Dublin.",
+        "Arthur Guiness visited London.",
+    ) < 1.0
 
 
 def test_punctuation_alignment_uses_reference_positions() -> None:

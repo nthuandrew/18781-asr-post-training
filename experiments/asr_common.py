@@ -64,6 +64,7 @@ class RewardConfig:
     wer_weight: float = 1.5
     wer_tolerance: float = 0.0
     number_weight: float = 0.25
+    entity_weight: float = 0.25
     punctuation_weight: float = 0.25
     disfluency_weight: float = 0.25
     edit_error_weight: float = 0.25
@@ -157,6 +158,7 @@ def aggregate_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
     keys = ["wer", "format_compliance", "harmful_edit_rate"]
     optional_keys = (
         "number_score",
+        "entity_score",
         "punctuation_score",
         "disfluency_score",
         "edit_error_score",
