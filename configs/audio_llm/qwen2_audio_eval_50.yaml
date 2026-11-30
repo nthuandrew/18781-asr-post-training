@@ -1,0 +1,37 @@
+model:
+  name: Qwen/Qwen2-Audio-7B-Instruct
+  adapter_path: null
+  dtype: bfloat16
+  load_in_4bit: true
+
+dataset:
+  path: google/fleurs
+  subset: en_us
+  split: test
+  audio_column: audio
+  text_column: transcription
+  id_column: id
+  sampling_rate: 16000
+  examples: 50
+  selection: shuffle
+  task_types:
+    - verbatim
+    - display_format
+    - structured_output
+  instruction_split: eval
+
+evaluation:
+  conditions:
+    - correct_audio
+    - shuffled_audio
+    - muted_audio
+    - text_only
+
+generation:
+  max_new_tokens: 128
+  do_sample: false
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/audio_llm_eval_50

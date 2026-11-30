@@ -1,7 +1,9 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 from transformers import Qwen2AudioConfig, Qwen2AudioForConditionalGeneration
 
 from data_prep.instruction_dataset import AudioInstructionExample
@@ -196,6 +198,20 @@ def test_evaluation_summary_averages_nested_numeric_metrics() -> None:
     )
 
     assert summary == {"instruction_compliance": 0.5, "wer": pytest.approx(0.3)}
+
+
+def test_audio_llm_eval_50_config_is_balanced_and_reproducible() -> None:
+    config = yaml.safe_load(
+        Path("configs/audio_llm/qwen2_audio_eval_50.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert config["dataset"]["examples"] == 50
+    assert config["dataset"]["selection"] == "shuffle"
+    assert len(config["dataset"]["task_types"]) == 3
+    assert len(config["evaluation"]["conditions"]) == 4
+    assert config["runtime"]["seed"] == 13
 
 
 def test_lora_targets_only_qwen_language_model() -> None:
