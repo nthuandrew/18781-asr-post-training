@@ -97,17 +97,27 @@ def number_alignment_score(reference: str, prediction: str) -> float:
 
 
 def _punctuation_events(text: str) -> list[tuple[str, int]]:
-    """Represent punctuation by mark and the number of preceding word tokens."""
+    """Represent punctuation by mark and the number of preceding word tokens.
+
+    Positions are counted over the same canonical token stream used by
+    ``_canonical_tokens`` and the reference-aware WER: disfluencies are removed
+    and spoken numbers are folded to digits before counting. Anchoring on raw
+    words instead makes a correctly placed mark score zero whenever the
+    hypothesis legitimately drops or adds a filler, so the punctuation
+    component would penalize the disfluency-removal objective it is meant to
+    sit alongside.
+    """
+    canonical_text = inverse_normalize_number_words(_DISFLUENCY_RE.sub(" ", text or ""))
     events: list[tuple[str, int]] = []
     word_count = 0
-    tokens = re.finditer(r"[A-Za-z0-9]+|[,;:.!?]", text or "")
+    tokens = re.finditer(r"[A-Za-z0-9]+|[,;:.!?]", canonical_text)
     for token_match in tokens:
         token = token_match.group(0)
         if token[0].isalnum():
             word_count += 1
         elif token in _PUNCTUATION:
-            before = (text or "")[: token_match.start()]
-            after = (text or "")[token_match.end() :]
+            before = canonical_text[: token_match.start()]
+            after = canonical_text[token_match.end() :]
             if before and after and before[-1].isdigit() and after[0].isdigit():
                 continue
             events.append((token, word_count))
