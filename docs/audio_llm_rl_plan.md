@@ -158,3 +158,15 @@ The same config can be reused without editing YAML:
 
 The measured pipeline checks and qualitative examples are summarized in
 [`audio_llm_smoke_results.md`](audio_llm_smoke_results.md).
+
+QLoRA DPO starts from the SFT adapter and uses the same frozen base model with
+the adapter disabled for reference log-probabilities:
+
+```bash
+.venv/bin/python scripts/run_audio_llm_dpo.py \
+  --config configs/audio_llm/qwen2_audio_dpo_smoke.yaml
+```
+
+The smoke pairs are deterministic controlled errors (schema violation, wrong
+style, entity substitution, or unsupported insertion), and every chosen and
+rejected response shares exactly the same audio and instruction.

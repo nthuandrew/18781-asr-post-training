@@ -71,3 +71,29 @@ The evaluation config can be reused for either model:
 
 Omit `--adapter-path` and choose a different output directory for the base
 model.
+
+## DPO pipeline check
+
+The first Audio LLM DPO smoke run started from the two-step SFT adapter and used
+the same frozen Qwen2-Audio base with the adapter disabled as its reference.
+One optimizer step accumulated two controlled pairs: one strict-JSON schema
+violation and one unsupported wrapper insertion.
+
+| DPO diagnostic | Value |
+|---|---:|
+| Loss | 0.4000 |
+| Mean preference logit | 0.8637 |
+| Policy chosen-rejected margin | 10.3971 |
+| Reference chosen-rejected margin | 1.7598 |
+| Gradient norm before clipping | 1.9090 |
+| Peak allocated GPU memory | 10.81 GB |
+
+The initial preference logit need not be zero: the policy already contains the
+SFT adapter, whereas the reference calculation disables it. The saved DPO
+adapter successfully reloaded into the same 24-case evaluation. Correct-audio
+aggregate metrics were unchanged from SFT after this single step. Only one
+generation changed (muted structured output), and neither version was valid
+JSON. This establishes execution correctness, not DPO effectiveness.
+
+The DPO artifacts are under `outputs/audio_llm_dpo_smoke/`, including the
+resolved config, per-step loss/margins, auditable preference pairs, and adapter.

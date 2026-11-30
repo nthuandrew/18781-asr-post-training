@@ -5,6 +5,7 @@ import torch
 from transformers import Qwen2AudioConfig, Qwen2AudioForConditionalGeneration
 
 from data_prep.instruction_dataset import AudioInstructionExample
+from data_prep.audio_preference_data import build_controlled_preference
 from data_prep.instruction_dataset import (
     build_instruction_example,
     instruction_for_task,
@@ -17,6 +18,7 @@ from evaluation.instruction_metrics import (
     word_error_components,
 )
 from experiments.audio_llm.evaluate import _mean_metrics
+from experiments.audio_llm.dpo import dpo_loss, load_config as load_dpo_config
 from experiments.audio_llm.sft import _attach_lora, load_config
 from models.audio_llm.qwen2_audio import (
     mask_response_labels,
@@ -211,3 +213,37 @@ def test_lora_targets_only_qwen_language_model() -> None:
     assert trainable_names
     assert all("language_model" in name for name in trainable_names)
     assert all("audio_tower" not in name for name in trainable_names)
+
+
+def test_controlled_preferences_share_prompt_and_isolate_schema_failure() -> None:
+    example = AudioInstructionExample(
+        sample_id="7:structured_output",
+        audio=[0.0],
+        instruction="Return strict JSON.",
+        response='{"transcript":"call 21.","entities":["21"]}',
+        reference="call twenty one",
+        task_type="structured_output",
+        entities=("21",),
+    )
+
+    pair = build_controlled_preference(example)
+
+    assert pair.example is example
+    assert pair.chosen == example.response
+    assert pair.rejected == example.reference
+    assert pair.error_type == "schema_violation"
+
+
+def test_audio_dpo_loss_is_differentiable_and_config_is_parseable() -> None:
+    policy = torch.tensor([-1.0, -3.0], requires_grad=True)
+    reference = torch.tensor([-2.0, -3.0])
+
+    loss, logit = dpo_loss(policy, reference, beta=0.1)
+    loss.backward()
+    config = load_dpo_config("configs/audio_llm/qwen2_audio_dpo_smoke.yaml")
+
+    assert loss.item() < 0.6932
+    assert logit.item() == pytest.approx(0.1)
+    assert policy.grad is not None
+    assert config.training.sft_adapter_path.endswith("audio_llm_sft_smoke/adapter")
+    assert config.training.steps == 1
