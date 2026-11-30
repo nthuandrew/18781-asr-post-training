@@ -13,7 +13,10 @@ import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
-from evaluation.metrics import compute_reference_aware_reward, wer_score
+from evaluation.metrics import (
+    compute_reference_aware_reward_details,
+    wer_score,
+)
 from experiments.asr_common import (
     ASRDataset,
     CommonConfig,
@@ -233,16 +236,21 @@ def train(config: DPOConfig, train_set: ASRDataset) -> Path:
         for step in progress:
             sample = train_set[step % len(train_set)]
             hypotheses = runner.generate(sample["speech"])
-            rewards = [
-                compute_reference_aware_reward(
+            reward_details = [
+                compute_reference_aware_reward_details(
                     sample["reference"],
                     hypothesis,
                     format_weight=config.reward.format_weight,
                     wer_weight=config.reward.wer_weight,
                     wer_tolerance=config.reward.wer_tolerance,
+                    number_weight=config.reward.number_weight,
+                    punctuation_weight=config.reward.punctuation_weight,
+                    disfluency_weight=config.reward.disfluency_weight,
+                    edit_error_weight=config.reward.edit_error_weight,
                 )
                 for hypothesis in hypotheses
             ]
+            rewards = [details["reward"] for details in reward_details]
             wers = [wer_score(sample["reference"], hypothesis) for hypothesis in hypotheses]
             if training.log_candidates:
                 for rank, (hypothesis, reward) in enumerate(zip(hypotheses, rewards), start=1):
@@ -261,6 +269,7 @@ def train(config: DPOConfig, train_set: ASRDataset) -> Path:
                 "reference": sample["reference"],
                 "hypotheses": hypotheses,
                 "rewards": [float(value) for value in rewards],
+                "reward_components": reward_details,
                 "wers": [float(value) for value in wers],
                 "accepted": pair is not None,
             }

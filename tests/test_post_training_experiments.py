@@ -3,6 +3,7 @@ import torch
 from evaluation.metrics import (
     compute_format_reward,
     compute_reference_aware_reward,
+    compute_reference_aware_reward_details,
     disfluency_removal_score,
     edit_error_counts,
     format_compliance,
@@ -172,6 +173,21 @@ def test_reference_aware_reward_penalizes_extra_content() -> None:
     clean = compute_reference_aware_reward("hello world", "Hello world.")
     bad = compute_reference_aware_reward("hello world", "Hello 999 world blah.")
     assert clean > bad
+
+
+def test_reference_aware_reward_does_not_double_penalize_numbers_or_disfluencies() -> None:
+    number_details = compute_reference_aware_reward_details(
+        "I have 10 dollars.", "I have ten dollars."
+    )
+    disfluency_details = compute_reference_aware_reward_details(
+        "um the meeting starts now", "the meeting starts now"
+    )
+    assert number_details["wer"] > 0.0
+    assert number_details["reference_aware_wer"] == 0.0
+    assert number_details["reward"] == 1.0
+    assert disfluency_details["wer"] > 0.0
+    assert disfluency_details["reference_aware_wer"] == 0.0
+    assert disfluency_details["reward"] == 1.0
 
 
 def test_aggregate_metrics() -> None:

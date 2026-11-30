@@ -171,21 +171,71 @@ def reference_aware_reward_components(reference: str, prediction: str) -> dict[s
     }
 
 
+def compute_reference_aware_reward_details(
+    reference: str,
+    hypothesis: str,
+    format_weight: float = 1.0,
+    wer_weight: float = 1.5,
+    wer_tolerance: float = 0.0,
+    number_weight: float = 0.25,
+    punctuation_weight: float = 0.25,
+    disfluency_weight: float = 0.25,
+    edit_error_weight: float = 0.25,
+) -> dict[str, float]:
+    """Return weighted reference-aware reward and auditable components."""
+    components = reference_aware_reward_components(reference, hypothesis)
+    weights = {
+        "number_score": number_weight,
+        "punctuation_score": punctuation_weight,
+        "disfluency_score": disfluency_weight,
+        "edit_error_score": edit_error_weight,
+    }
+    total_weight = sum(weights.values())
+    if total_weight <= 0.0:
+        raise ValueError("At least one reference-aware reward weight must be positive")
+    alignment_score = sum(components[key] * weights[key] for key in weights) / total_weight
+    raw_wer = wer_score(reference, hypothesis)
+    # Match the reward penalty to the canonical edit metrics. Equivalent
+    # number spellings and intentional disfluency removal should not be
+    # penalized once by the component score and again by raw WER.
+    reference_tokens = _canonical_tokens(reference)
+    hypothesis_tokens = _canonical_tokens(hypothesis)
+    reference_aware_wer = _levenshtein_distance(
+        " ".join(reference_tokens), " ".join(hypothesis_tokens)
+    ) / max(len(reference_tokens), 1)
+    penalty = max(0.0, reference_aware_wer - wer_tolerance)
+    return {
+        **components,
+        "alignment_score": alignment_score,
+        "wer": raw_wer,
+        "reference_aware_wer": reference_aware_wer,
+        "reward": float(format_weight * alignment_score - wer_weight * penalty),
+    }
+
+
 def compute_reference_aware_reward(
     reference: str,
     hypothesis: str,
     format_weight: float = 1.0,
     wer_weight: float = 1.5,
     wer_tolerance: float = 0.0,
+    number_weight: float = 0.25,
+    punctuation_weight: float = 0.25,
+    disfluency_weight: float = 0.25,
+    edit_error_weight: float = 0.25,
 ) -> float:
     """Reward reference-aligned formatting while penalizing recognition errors."""
-    components = reference_aware_reward_components(reference, hypothesis)
-    alignment_score = sum(
-        components[key]
-        for key in ("number_score", "punctuation_score", "disfluency_score", "edit_error_score")
-    ) / 4.0
-    penalty = max(0.0, wer_score(reference, hypothesis) - wer_tolerance)
-    return float(format_weight * alignment_score - wer_weight * penalty)
+    return compute_reference_aware_reward_details(
+        reference,
+        hypothesis,
+        format_weight=format_weight,
+        wer_weight=wer_weight,
+        wer_tolerance=wer_tolerance,
+        number_weight=number_weight,
+        punctuation_weight=punctuation_weight,
+        disfluency_weight=disfluency_weight,
+        edit_error_weight=edit_error_weight,
+    )["reward"]
 
 
 def _levenshtein_distance(reference: str, hypothesis: str) -> int:
@@ -287,11 +337,13 @@ def reward_hacking_tracker(format_score: float, wer: float, threshold: float = 0
 
 def compute_metrics(reference: str, prediction: str) -> Dict[str, float]:
     """Compute lexical, formatting, and reference-aware reward metrics."""
+    reward_details = compute_reference_aware_reward_details(reference, prediction)
     components = reference_aware_reward_components(reference, prediction)
     return {
         "wer": wer_score(reference, prediction),
         "format_compliance": format_compliance(prediction),
         "harmful_edit_rate": harmful_edit_rate(reference, prediction),
         **components,
-        "reference_aware_reward": compute_reference_aware_reward(reference, prediction),
+        "reference_aware_wer": reward_details["reference_aware_wer"],
+        "reference_aware_reward": reward_details["reward"],
     }

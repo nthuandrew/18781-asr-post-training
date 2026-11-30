@@ -63,6 +63,10 @@ class RewardConfig:
     format_weight: float = 1.0
     wer_weight: float = 1.5
     wer_tolerance: float = 0.0
+    number_weight: float = 0.25
+    punctuation_weight: float = 0.25
+    disfluency_weight: float = 0.25
+    edit_error_weight: float = 0.25
 
 
 @dataclass
@@ -159,6 +163,7 @@ def aggregate_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
         "insertion_rate",
         "deletion_rate",
         "substitution_rate",
+        "reference_aware_wer",
         "reference_aware_reward",
     )
     keys.extend(key for key in optional_keys if key in rows[0])
