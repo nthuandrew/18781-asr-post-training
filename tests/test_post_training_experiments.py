@@ -1,6 +1,17 @@
 import torch
 
-from evaluation.metrics import compute_format_reward, format_compliance
+from evaluation.metrics import (
+    compute_format_reward,
+    compute_reference_aware_reward,
+    compute_reference_aware_reward_details,
+    disfluency_removal_score,
+    entity_preservation_score,
+    edit_error_counts,
+    format_compliance,
+    number_alignment_score,
+    punctuation_alignment_score,
+    reference_aware_reward_components,
+)
 from experiments.asr_common import (
     aggregate_metrics,
     parse_common_config,
@@ -104,6 +115,91 @@ def test_wer_tolerance_is_a_free_window() -> None:
         "hello world", "hello there", wer_tolerance=0.5
     )
     assert reward_with_tolerance > reward_without_tolerance
+
+
+def test_number_alignment_accepts_spoken_and_written_forms() -> None:
+    assert number_alignment_score(
+        "The meeting is at thirty five Main Street.",
+        "The meeting is at 35 Main Street.",
+    ) == 1.0
+
+
+def test_number_alignment_penalizes_wrong_or_extra_numbers() -> None:
+    reference = "The meeting is tomorrow."
+    assert number_alignment_score(reference, "The meeting is 999 tomorrow.") == 0.0
+    assert number_alignment_score("The meeting is at thirty five.", "The meeting is at 99.") == 0.0
+
+
+def test_entity_preservation_score_matches_named_entities() -> None:
+    assert entity_preservation_score(
+        "Arthur Guinness visited Dublin.",
+        "Arthur Guinness visited Dublin.",
+    ) == 1.0
+    assert entity_preservation_score(
+        "Arthur Guinness visited Dublin.",
+        "Arthur Guiness visited London.",
+    ) < 1.0
+
+
+def test_punctuation_alignment_uses_reference_positions() -> None:
+    reference = "Hello, world."
+    assert punctuation_alignment_score(reference, "Hello, world.") == 1.0
+    assert punctuation_alignment_score(reference, "Hello world.") == 2.0 / 3.0
+
+
+def test_punctuation_without_reference_marks_only_requires_well_formed_text() -> None:
+    assert punctuation_alignment_score("hello world", "Hello, world.") == 1.0
+    assert punctuation_alignment_score("hello world", ", Hello world") == 0.0
+
+
+def test_disfluency_score_rewards_removal_and_penalizes_insertion() -> None:
+    assert disfluency_removal_score("um hello", "hello") == 1.0
+    assert disfluency_removal_score("hello", "um hello") == 0.0
+    assert disfluency_removal_score("hello", "hello") == 1.0
+
+
+def test_edit_error_counts_are_reference_aware() -> None:
+    assert edit_error_counts("hello world", "hello there") == {
+        "insertion": 0,
+        "deletion": 0,
+        "substitution": 1,
+    }
+    assert edit_error_counts("hello world", "hello") == {
+        "insertion": 0,
+        "deletion": 1,
+        "substitution": 0,
+    }
+
+
+def test_reference_aware_reward_components_are_auditable() -> None:
+    components = reference_aware_reward_components(
+        "um the meeting is at thirty five Main Street.",
+        "The meeting is at 35 Main Street.",
+    )
+    assert components["number_score"] == 1.0
+    assert components["disfluency_score"] == 1.0
+    assert components["edit_error_score"] == 1.0
+
+
+def test_reference_aware_reward_penalizes_extra_content() -> None:
+    clean = compute_reference_aware_reward("hello world", "Hello world.")
+    bad = compute_reference_aware_reward("hello world", "Hello 999 world blah.")
+    assert clean > bad
+
+
+def test_reference_aware_reward_does_not_double_penalize_numbers_or_disfluencies() -> None:
+    number_details = compute_reference_aware_reward_details(
+        "I have 10 dollars.", "I have ten dollars."
+    )
+    disfluency_details = compute_reference_aware_reward_details(
+        "um the meeting starts now", "the meeting starts now"
+    )
+    assert number_details["wer"] > 0.0
+    assert number_details["reference_aware_wer"] == 0.0
+    assert number_details["reward"] == 1.0
+    assert disfluency_details["wer"] > 0.0
+    assert disfluency_details["reference_aware_wer"] == 0.0
+    assert disfluency_details["reward"] == 1.0
 
 
 def test_aggregate_metrics() -> None:

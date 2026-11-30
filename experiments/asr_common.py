@@ -17,7 +17,10 @@ import torch.nn.functional as F
 import yaml
 from datasets import Audio, load_dataset
 from espnet2.bin.s2t_inference import Speech2Text
-from espnet.nets.pytorch_backend.nets_utils import pad_list
+try:
+    from espnet2.legacy.nets.pytorch_backend.nets_utils import pad_list
+except ModuleNotFoundError:  
+    from espnet.nets.pytorch_backend.nets_utils import pad_list
 from espnet2.train.preprocessor import S2TPreprocessor
 from tqdm.auto import tqdm
 
@@ -60,6 +63,11 @@ class RewardConfig:
     format_weight: float = 1.0
     wer_weight: float = 1.5
     wer_tolerance: float = 0.0
+    number_weight: float = 0.25
+    entity_weight: float = 0.25
+    punctuation_weight: float = 0.25
+    disfluency_weight: float = 0.25
+    edit_error_weight: float = 0.25
 
 
 @dataclass
@@ -147,7 +155,20 @@ def resolve_training_steps(
 def aggregate_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
     if not rows:
         return {"wer": math.nan, "format_compliance": math.nan, "harmful_edit_rate": math.nan}
-    keys = ("wer", "format_compliance", "harmful_edit_rate")
+    keys = ["wer", "format_compliance", "harmful_edit_rate"]
+    optional_keys = (
+        "number_score",
+        "entity_score",
+        "punctuation_score",
+        "disfluency_score",
+        "edit_error_score",
+        "insertion_rate",
+        "deletion_rate",
+        "substitution_rate",
+        "reference_aware_wer",
+        "reference_aware_reward",
+    )
+    keys.extend(key for key in optional_keys if key in rows[0])
     return {key: float(np.mean([float(row[key]) for row in rows])) for key in keys}
 
 

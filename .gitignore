@@ -20,3 +20,5 @@ outputs/
 .idea/
 
 *.wav
+
+configs/*_local.yaml
