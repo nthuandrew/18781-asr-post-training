@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import random
+import time
 from typing import Any, Sequence
 
 import numpy as np
@@ -47,6 +48,9 @@ class TrainingConfig:
     learning_rate: float = 2.0e-4
     max_grad_norm: float = 1.0
     gradient_checkpointing: bool = True
+    validation_interval: int | None = None
+    validation_batches: int = 8
+    checkpoint_interval: int | None = None
 
 
 @dataclass
@@ -60,6 +64,7 @@ class RuntimeConfig:
 class AudioLLMSFTConfig:
     model: AudioLLMModelConfig
     dataset: InstructionDatasetConfig
+    validation_dataset: InstructionDatasetConfig | None
     lora: LoRAConfig
     training: TrainingConfig
     runtime: RuntimeConfig
@@ -68,6 +73,9 @@ class AudioLLMSFTConfig:
         return {
             "model": asdict(self.model),
             "dataset": asdict(self.dataset),
+            "validation_dataset": (
+                asdict(self.validation_dataset) if self.validation_dataset else None
+            ),
             "lora": asdict(self.lora),
             "training": asdict(self.training),
             "runtime": asdict(self.runtime),
@@ -79,9 +87,19 @@ def load_config(path: str | Path) -> AudioLLMSFTConfig:
     dataset_values = dict(values.get("dataset", {}))
     if "task_types" in dataset_values:
         dataset_values["task_types"] = tuple(dataset_values["task_types"])
+    validation_values = values.get("validation_dataset")
+    if validation_values is not None:
+        validation_values = dict(validation_values)
+        if "task_types" in validation_values:
+            validation_values["task_types"] = tuple(validation_values["task_types"])
     return AudioLLMSFTConfig(
         model=AudioLLMModelConfig(**values.get("model", {})),
         dataset=InstructionDatasetConfig(**dataset_values),
+        validation_dataset=(
+            InstructionDatasetConfig(**validation_values)
+            if validation_values is not None
+            else None
+        ),
         lora=LoRAConfig(**values.get("lora", {})),
         training=TrainingConfig(**values.get("training", {})),
         runtime=RuntimeConfig(**values.get("runtime", {})),
@@ -165,6 +183,32 @@ def _next_batch(
     return rows, cursor, completed_epochs
 
 
+def _validation_loss(
+    wrapper: Qwen2AudioWrapper,
+    dataset: HFAudioInstructionDataset,
+    *,
+    batch_size: int,
+    max_batches: int,
+) -> tuple[float, list[float]]:
+    """Compute deterministic held-out assistant-only loss."""
+    was_training = wrapper.model.training
+    wrapper.model.eval()
+    losses: list[float] = []
+    with torch.no_grad():
+        for start in range(0, len(dataset), batch_size):
+            if len(losses) >= max_batches:
+                break
+            rows = [dataset[index] for index in range(start, min(start + batch_size, len(dataset)))]
+            loss = wrapper.sft_batch_loss(
+                [row.audio for row in rows],
+                [row.instruction for row in rows],
+                [row.response for row in rows],
+            )
+            losses.append(float(loss.detach().cpu()))
+    wrapper.model.train(was_training)
+    return float(np.mean(losses)), losses
+
+
 def train(config: AudioLLMSFTConfig) -> Path:
     random.seed(config.runtime.seed)
     np.random.seed(config.runtime.seed)
@@ -172,6 +216,23 @@ def train(config: AudioLLMSFTConfig) -> Path:
     dataset = HFAudioInstructionDataset(config.dataset, seed=config.runtime.seed)
     if len(dataset) == 0:
         raise ValueError("Instruction dataset is empty")
+    validation_dataset = (
+        HFAudioInstructionDataset(
+            config.validation_dataset, seed=config.runtime.seed + 1
+        )
+        if config.validation_dataset is not None
+        else None
+    )
+    if config.training.validation_interval is not None:
+        if config.training.validation_interval <= 0:
+            raise ValueError("validation_interval must be positive")
+        if validation_dataset is None:
+            raise ValueError("validation_interval requires validation_dataset")
+    if (
+        config.training.checkpoint_interval is not None
+        and config.training.checkpoint_interval <= 0
+    ):
+        raise ValueError("checkpoint_interval must be positive")
 
     wrapper = Qwen2AudioWrapper(
         config.model.name,
@@ -200,9 +261,17 @@ def train(config: AudioLLMSFTConfig) -> Path:
     cursor = 0
     epoch = 1
     log_path = output_dir / "training_log.jsonl"
+    validation_log_path = output_dir / "validation_log.jsonl"
+    started_at = time.monotonic()
+    examples_seen = 0
     progress = tqdm(total=total_steps, desc="Audio LLM QLoRA SFT", unit="step")
-    with log_path.open("w", encoding="utf-8") as log_file:
+    with (
+        log_path.open("w", encoding="utf-8") as log_file,
+        validation_log_path.open("w", encoding="utf-8") as validation_log,
+    ):
         for optimizer_step in range(total_steps):
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
             optimizer.zero_grad(set_to_none=True)
             micro_losses: list[float] = []
             sample_ids: list[str] = []
@@ -225,6 +294,7 @@ def train(config: AudioLLMSFTConfig) -> Path:
                 micro_losses.append(float(loss.detach().cpu()))
                 sample_ids.extend(row.sample_id for row in rows)
                 task_types.extend(row.task_type for row in rows)
+                examples_seen += len(rows)
 
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 trainable, config.training.max_grad_norm
@@ -243,15 +313,59 @@ def train(config: AudioLLMSFTConfig) -> Path:
                 "learning_rate": float(optimizer.param_groups[0]["lr"]),
                 "sample_ids": sample_ids,
                 "task_types": task_types,
+                "examples_seen": examples_seen,
+                "elapsed_seconds": time.monotonic() - started_at,
             }
             if torch.cuda.is_available():
                 record["gpu_peak_memory_allocated_gb"] = (
                     torch.cuda.max_memory_allocated() / 1024**3
                 )
+            completed_step = optimizer_step + 1
+            if (
+                validation_dataset is not None
+                and config.training.validation_interval is not None
+                and completed_step % config.training.validation_interval == 0
+            ):
+                validation_loss, validation_losses = _validation_loss(
+                    wrapper,
+                    validation_dataset,
+                    batch_size=config.training.micro_batch_size,
+                    max_batches=config.training.validation_batches,
+                )
+                validation_record = {
+                    "optimizer_step": optimizer_step,
+                    "validation_loss": validation_loss,
+                    "batch_losses": validation_losses,
+                    "evaluated_examples": sum(
+                        min(
+                            config.training.micro_batch_size,
+                            max(
+                                len(validation_dataset)
+                                - batch * config.training.micro_batch_size,
+                                0,
+                            ),
+                        )
+                        for batch in range(len(validation_losses))
+                    ),
+                    "elapsed_seconds": time.monotonic() - started_at,
+                }
+                validation_log.write(json.dumps(validation_record) + "\n")
+                validation_log.flush()
+                record["validation_loss"] = validation_loss
+            if (
+                config.training.checkpoint_interval is not None
+                and completed_step % config.training.checkpoint_interval == 0
+                and completed_step < total_steps
+            ):
+                checkpoint_dir = output_dir / "checkpoints" / f"step-{completed_step:06d}"
+                wrapper.model.save_pretrained(checkpoint_dir)
             log_file.write(json.dumps(record) + "\n")
             log_file.flush()
             progress.update(1)
-            progress.set_postfix(loss=f"{record['loss']:.4f}")
+            postfix = {"loss": f"{record['loss']:.4f}"}
+            if "validation_loss" in record:
+                postfix["val"] = f"{record['validation_loss']:.4f}"
+            progress.set_postfix(**postfix)
     progress.close()
 
     adapter_dir = output_dir / "adapter"

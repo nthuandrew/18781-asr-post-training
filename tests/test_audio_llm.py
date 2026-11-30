@@ -173,6 +173,20 @@ def test_audio_llm_sft_smoke_config_is_parseable() -> None:
     assert config.training.steps == 2
 
 
+def test_audio_llm_full_sft_config_has_held_out_validation() -> None:
+    config = load_config("configs/audio_llm/qwen2_audio_sft_full.yaml")
+
+    assert config.dataset.examples == 1000
+    assert config.validation_dataset is not None
+    assert config.validation_dataset.split == "validation"
+    assert config.validation_dataset.instruction_split == "eval"
+    assert config.training.epochs == 2
+    assert config.training.micro_batch_size == 1
+    assert config.training.gradient_accumulation_steps == 8
+    assert config.training.validation_interval == 50
+    assert config.training.checkpoint_interval == 100
+
+
 def test_evaluation_summary_averages_nested_numeric_metrics() -> None:
     summary = _mean_metrics(
         [

@@ -136,6 +136,17 @@ QLoRA SFT smoke training:
   --config configs/audio_llm/qwen2_audio_sft_smoke.yaml
 ```
 
+Full SFT uses 1,000 source utterances expanded across three tasks, two epochs,
+held-out validation instructions, and periodic adapter checkpoints:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+HF_HOME=/opt/dlami/nvme/hf-cache \
+TOKENIZERS_PARALLELISM=false \
+.venv/bin/python scripts/run_audio_llm_sft.py \
+  --config configs/audio_llm/qwen2_audio_sft_full.yaml
+```
+
 Base or adapter evaluation across correct, shuffled, muted, and absent audio:
 
 ```bash
