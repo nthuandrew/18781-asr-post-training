@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
-from evaluation.metrics import compute_format_reward, wer_score
+from evaluation.metrics import compute_reference_aware_reward, wer_score
 from experiments.asr_common import (
     ASRDataset,
     CommonConfig,
@@ -234,7 +234,7 @@ def train(config: DPOConfig, train_set: ASRDataset) -> Path:
             sample = train_set[step % len(train_set)]
             hypotheses = runner.generate(sample["speech"])
             rewards = [
-                compute_format_reward(
+                compute_reference_aware_reward(
                     sample["reference"],
                     hypothesis,
                     format_weight=config.reward.format_weight,

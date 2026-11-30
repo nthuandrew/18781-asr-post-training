@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Dict
+
+from data_prep.text_preprocessing import inverse_normalize_number_words
 
 try:
     from jiwer import wer as jiwer_wer
@@ -14,6 +17,175 @@ except ImportError:  # pragma: no cover - jiwer is optional for lightweight envi
 def _normalize_text(text: str) -> str:
     normalized = re.sub(r"[^a-z0-9]+", " ", (text or "").lower())
     return re.sub(r"\s+", " ", normalized).strip()
+
+
+_DISFLUENCY_RE = re.compile(r"\b(?:um|uh|erm|mm|you\s+know)\b", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"(?<![a-z])\d+(?:[.,]\d+)*(?:st|nd|rd|th)?%?\b", re.IGNORECASE)
+_PUNCTUATION = ",;:.!?"
+
+
+def _canonical_tokens(text: str) -> list[str]:
+    """Tokenize text after applying the repo's deterministic number normalization."""
+    # Disfluency removal is an explicit alignment objective, not a lexical
+    # deletion error. Remove these tokens before computing edit operations.
+    without_disfluencies = _DISFLUENCY_RE.sub(" ", text or "")
+    canonical = inverse_normalize_number_words(without_disfluencies)
+    return _normalize_text(canonical).split()
+
+
+def _number_values(text: str) -> list[str]:
+    """Extract canonical written numbers, treating spoken and digit forms alike."""
+    canonical = inverse_normalize_number_words(text or "").lower()
+    return _NUMBER_RE.findall(canonical)
+
+
+def number_alignment_score(reference: str, prediction: str) -> float:
+    """Return number precision/recall F1 against a reference transcript."""
+    reference_numbers = Counter(_number_values(reference))
+    prediction_numbers = Counter(_number_values(prediction))
+    if not reference_numbers:
+        return 1.0 if not prediction_numbers else 0.0
+    overlap = sum((reference_numbers & prediction_numbers).values())
+    precision = overlap / max(sum(prediction_numbers.values()), 1)
+    recall = overlap / sum(reference_numbers.values())
+    if precision + recall == 0.0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def _punctuation_events(text: str) -> list[tuple[str, int]]:
+    """Represent punctuation by mark and the number of preceding word tokens."""
+    events: list[tuple[str, int]] = []
+    word_count = 0
+    tokens = re.finditer(r"[A-Za-z0-9]+|[,;:.!?]", text or "")
+    for token_match in tokens:
+        token = token_match.group(0)
+        if token[0].isalnum():
+            word_count += 1
+        elif token in _PUNCTUATION:
+            before = (text or "")[: token_match.start()]
+            after = (text or "")[token_match.end() :]
+            if before and after and before[-1].isdigit() and after[0].isdigit():
+                continue
+            events.append((token, word_count))
+    return events
+
+
+def _well_formed_punctuation(text: str) -> float:
+    stripped = (text or "").strip()
+    if not stripped:
+        return 0.0
+    if re.search(r"^[,;:.!?]|\s[,;:.!?]|[,;:.!?]{2,}", stripped):
+        return 0.0
+    return 1.0
+
+
+def punctuation_alignment_score(reference: str, prediction: str) -> float:
+    """Score punctuation at reference positions when the reference contains it.
+
+    Raw FLEURS references often have no punctuation. In that case the metric is
+    deliberately neutral about which punctuation to add, but still rejects
+    malformed punctuation such as leading or repeated marks.
+    """
+    reference_events = _punctuation_events(reference)
+    prediction_events = _punctuation_events(prediction)
+    if not reference_events:
+        return _well_formed_punctuation(prediction)
+    overlap = sum((Counter(reference_events) & Counter(prediction_events)).values())
+    precision = overlap / max(len(prediction_events), 1)
+    recall = overlap / len(reference_events)
+    if precision + recall == 0.0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def disfluency_removal_score(reference: str, prediction: str) -> float:
+    """Reward removing reference disfluencies and penalize newly inserted ones."""
+    reference_count = len(_DISFLUENCY_RE.findall(reference or ""))
+    prediction_count = len(_DISFLUENCY_RE.findall(prediction or ""))
+    if prediction_count == 0:
+        return 1.0
+    return max(0.0, 1.0 - prediction_count / max(reference_count, 1))
+
+
+def edit_error_counts(reference: str, prediction: str) -> dict[str, int]:
+    """Return token-level insertion, deletion, and substitution counts."""
+    reference_tokens = _canonical_tokens(reference)
+    prediction_tokens = _canonical_tokens(prediction)
+    rows = len(reference_tokens) + 1
+    cols = len(prediction_tokens) + 1
+    costs = [[0] * cols for _ in range(rows)]
+    operations: list[list[str | None]] = [[None] * cols for _ in range(rows)]
+    for row in range(1, rows):
+        costs[row][0] = row
+        operations[row][0] = "deletion"
+    for column in range(1, cols):
+        costs[0][column] = column
+        operations[0][column] = "insertion"
+    for row in range(1, rows):
+        for column in range(1, cols):
+            choices = [
+                (costs[row - 1][column] + 1, "deletion"),
+                (costs[row][column - 1] + 1, "insertion"),
+                (
+                    costs[row - 1][column - 1]
+                    + (reference_tokens[row - 1] != prediction_tokens[column - 1]),
+                    "match" if reference_tokens[row - 1] == prediction_tokens[column - 1] else "substitution",
+                ),
+            ]
+            costs[row][column], operations[row][column] = min(choices, key=lambda item: item[0])
+    counts = {"insertion": 0, "deletion": 0, "substitution": 0}
+    row, column = rows - 1, cols - 1
+    while row or column:
+        operation = operations[row][column]
+        if operation == "insertion":
+            counts["insertion"] += 1
+            column -= 1
+        elif operation == "deletion":
+            counts["deletion"] += 1
+            row -= 1
+        else:
+            if operation == "substitution":
+                counts["substitution"] += 1
+            row -= 1
+            column -= 1
+    return counts
+
+
+def reference_aware_reward_components(reference: str, prediction: str) -> dict[str, float]:
+    """Return auditable reward components for one reference/prediction pair."""
+    edits = edit_error_counts(reference, prediction)
+    reference_length = max(len(_canonical_tokens(reference)), 1)
+    edit_error_rate = min(
+        1.0,
+        sum(edits.values()) / reference_length,
+    )
+    return {
+        "number_score": number_alignment_score(reference, prediction),
+        "punctuation_score": punctuation_alignment_score(reference, prediction),
+        "disfluency_score": disfluency_removal_score(reference, prediction),
+        "edit_error_score": 1.0 - edit_error_rate,
+        "insertion_rate": edits["insertion"] / reference_length,
+        "deletion_rate": edits["deletion"] / reference_length,
+        "substitution_rate": edits["substitution"] / reference_length,
+    }
+
+
+def compute_reference_aware_reward(
+    reference: str,
+    hypothesis: str,
+    format_weight: float = 1.0,
+    wer_weight: float = 1.5,
+    wer_tolerance: float = 0.0,
+) -> float:
+    """Reward reference-aligned formatting while penalizing recognition errors."""
+    components = reference_aware_reward_components(reference, hypothesis)
+    alignment_score = sum(
+        components[key]
+        for key in ("number_score", "punctuation_score", "disfluency_score", "edit_error_score")
+    ) / 4.0
+    penalty = max(0.0, wer_score(reference, hypothesis) - wer_tolerance)
+    return float(format_weight * alignment_score - wer_weight * penalty)
 
 
 def _levenshtein_distance(reference: str, hypothesis: str) -> int:
@@ -114,9 +286,12 @@ def reward_hacking_tracker(format_score: float, wer: float, threshold: float = 0
 
 
 def compute_metrics(reference: str, prediction: str) -> Dict[str, float]:
-    """Compute a minimal set of evaluation metrics."""
+    """Compute lexical, formatting, and reference-aware reward metrics."""
+    components = reference_aware_reward_components(reference, prediction)
     return {
         "wer": wer_score(reference, prediction),
         "format_compliance": format_compliance(prediction),
         "harmful_edit_rate": harmful_edit_rate(reference, prediction),
+        **components,
+        "reference_aware_reward": compute_reference_aware_reward(reference, prediction),
     }
