@@ -212,3 +212,5 @@ stopped at 14:41:06 with zero tasks. No mixed/fallback training result is claime
 Added a CPU cloud coordinator that sequentially calls the two GPU experiments,
 with failure propagation and unchanged per-run budget limits. Submit with Modal
 --detach and spawn so continuation no longer depends on the chat/local client.
+
+Detached coordinator reached the mixed GPU backward pass and failed with a torch checkpoint recomputation metadata mismatch. Mixed mode built its preference graph in eval mode, switched to train for SFT, then backpropagated their sum; checkpoint recomputation therefore saw a different mode. Fix: backpropagate the preference term before switching modes, then accumulate the weighted SFT gradient before the same optimizer step. Adaptive mode does not combine both terms for the same example. The queue stopped before adaptive. Relaunch the two controls after this fix.

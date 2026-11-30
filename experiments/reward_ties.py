@@ -179,6 +179,11 @@ def run(values, persist=lambda: None):
                     loss = policy_loss + cfg["kl_beta"] * kl
                     policy_losses.append(float(policy_loss.detach()))
                     kls.append(float(kl.detach()))
+                    # Checkpoint recomputation must occur before SFT switches to train mode.
+                    if not torch.isfinite(loss).item():
+                        raise FloatingPointError("Nonfinite preference loss")
+                    (loss / len(pending)).backward()
+                    loss = None
                 if supervised_weight:
                     supervised_sample = dict(sample, reference=transform_training_text(
                         sample["raw_reference"], "format_sft_v1"
