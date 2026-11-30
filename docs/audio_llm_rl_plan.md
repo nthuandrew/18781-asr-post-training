@@ -146,3 +146,15 @@ Base or adapter evaluation across correct, shuffled, muted, and absent audio:
 Set `model.adapter_path` in the evaluation config to the SFT adapter directory
 to evaluate the trained model. Evaluation prompts come from a held-out wording
 bank (`instruction_split: eval`) rather than the training templates.
+
+The same config can be reused without editing YAML:
+
+```bash
+.venv/bin/python scripts/evaluate_audio_llm.py \
+  --config configs/audio_llm/qwen2_audio_eval_smoke.yaml \
+  --adapter-path outputs/audio_llm_sft_smoke/adapter \
+  --output-dir outputs/audio_llm_sft_eval_smoke
+```
+
+The measured pipeline checks and qualitative examples are summarized in
+[`audio_llm_smoke_results.md`](audio_llm_smoke_results.md).

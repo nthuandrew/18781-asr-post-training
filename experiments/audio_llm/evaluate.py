@@ -11,6 +11,7 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 import yaml
+from tqdm.auto import tqdm
 
 from data_prep.instruction_dataset import (
     HFAudioInstructionDataset,
@@ -74,9 +75,20 @@ def evaluate(config: dict[str, Any]) -> dict[str, dict[str, float]]:
     generation = config.get("generation", {})
     rows: list[dict[str, Any]] = []
     task_count = len(dataset.config.task_types)
+    progress = tqdm(
+        total=len(dataset) * len(conditions),
+        desc="Audio LLM eval",
+        unit="generation",
+        dynamic_ncols=True,
+    )
     for index in range(len(dataset)):
         example = dataset[index]
         for condition in conditions:
+            progress.set_postfix(
+                task=example.task_type,
+                condition=condition,
+                refresh=False,
+            )
             if condition == "text_only":
                 prediction = wrapper.generate_text_only(
                     example.instruction, **generation
@@ -109,6 +121,8 @@ def evaluate(config: dict[str, Any]) -> dict[str, dict[str, float]]:
                     "metrics": metrics,
                 }
             )
+            progress.update()
+    progress.close()
 
     with (output_dir / "predictions.jsonl").open("w", encoding="utf-8") as handle:
         for row in rows:
@@ -132,8 +146,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--config", default="configs/audio_llm/qwen2_audio_eval_smoke.yaml"
     )
+    parser.add_argument(
+        "--adapter-path",
+        default=None,
+        help="Optional PEFT adapter override; omit to evaluate the base model.",
+    )
+    parser.add_argument(
+        "--output-dir", default=None, help="Optional runtime.output_dir override."
+    )
     args = parser.parse_args(argv)
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if args.adapter_path:
+        config["model"]["adapter_path"] = args.adapter_path
+    if args.output_dir:
+        config["runtime"]["output_dir"] = args.output_dir
     print(json.dumps(evaluate(config), indent=2))
     return 0
 
