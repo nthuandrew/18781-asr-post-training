@@ -110,12 +110,27 @@ def pilot(values, source_revision):
         result = run(values, persist=volume.commit)
         ledger[-1]["status"] = "complete"
         return {"run_id": run_id, **result}
-    except BaseException:
-        ledger[-1]["status"] = "failed"
+    except BaseException as error:
         import sys
+        import traceback
+
+        ledger[-1]["status"] = "failed"
+        out = Path(values["runtime"]["output_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "failure.json").write_text(json.dumps({
+            "run_id": run_id,
+            "source_revision": source_revision,
+            "error_type": type(error).__name__,
+            "traceback": traceback.format_exc(),
+        }, indent=2))
+        ledger_path.write_text(json.dumps(ledger, indent=2))
+        volume.commit()
         wandb = sys.modules.get("wandb")
         if wandb is not None and wandb.run is not None:
-            wandb.finish(exit_code=1)
+            try:
+                wandb.finish(exit_code=1)
+            except Exception:
+                traceback.print_exc()
         raise
     finally:
         ledger_path.write_text(json.dumps(ledger, indent=2))

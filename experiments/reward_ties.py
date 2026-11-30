@@ -56,7 +56,19 @@ def run(values, persist=lambda: None):
         tracking_mode = values["tracking"].get("mode", "online")
         if tracking_mode != "online":
             raise ValueError("This experiment requires confirmed online W&B tracking")
-        wandb.login(verify=True, timeout=30)
+        from wandb.errors import AuthenticationError
+
+        for attempt in range(3):
+            try:
+                wandb.login(verify=True, timeout=30)
+                break
+            except AuthenticationError as error:
+                transient = "did not respond in time" in str(error).lower()
+                if not transient or attempt == 2:
+                    raise
+                delay = 5 * (2 ** attempt)
+                print(f"W&B verification timed out; retrying in {delay}s", flush=True)
+                time.sleep(delay)
         run_wandb = wandb.init(
             project="asr-reward-ties", name=out.name, config=values, mode="online",
             dir=str(out), settings=wandb.Settings(init_timeout=45),
