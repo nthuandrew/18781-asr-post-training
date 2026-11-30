@@ -97,3 +97,42 @@ JSON. This establishes execution correctness, not DPO effectiveness.
 
 The DPO artifacts are under `outputs/audio_llm_dpo_smoke/`, including the
 resolved config, per-step loss/margins, auditable preference pairs, and adapter.
+
+## GRPO pipeline check
+
+The Audio LLM GRPO smoke run also started from the two-step SFT adapter and used
+the adapter-disabled base for reference log-probabilities. It sampled four
+candidates online for each prompt. Groups with no reward variance were logged
+and skipped; `training.steps` counts successful optimizer updates rather than
+sampling attempts.
+
+The first four attempted groups had identical rewards even when their surface
+forms differed. The fifth prompt produced two unique candidates and two reward
+values, allowing one real optimizer update.
+
+| GRPO diagnostic | Value |
+|---|---:|
+| Total loss | 0.000130 |
+| Policy loss | approximately 0 at the pre-update policy |
+| KL penalty | 0.006477 |
+| Mean reward | 0.0530 |
+| Reward standard deviation | 0.2231 |
+| Reward range | -0.3333 to 0.1818 |
+| Initial probability ratio | 1.0000 |
+| Initial clip fraction | 0.0000 |
+| Gradient norm before clipping | 1.6337 |
+| Peak allocated GPU memory | 11.69 GB |
+
+The zero-valued initial policy loss is expected because normalized group
+advantages sum to zero while all pre-update probability ratios equal one; its
+gradient is nevertheless non-zero. LoRA dropout is disabled during GRPO ratio
+estimation so old and current policy distributions match, while train mode is
+retained for gradient checkpointing.
+
+The saved adapter reloaded successfully into the same 24-case anti-shortcut
+evaluation. Correct-audio aggregate metrics were unchanged from SFT and DPO
+after one update. This is an end-to-end execution check, not evidence that GRPO
+does or does not improve the model. Artifacts are under
+`outputs/audio_llm_grpo_smoke/`, including component-level rewards, skipped
+groups, advantages, policy/reference log-probabilities, training diagnostics,
+and the adapter.

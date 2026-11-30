@@ -170,3 +170,12 @@ the adapter disabled for reference log-probabilities:
 The smoke pairs are deterministic controlled errors (schema violation, wrong
 style, entity substitution, or unsupported insertion), and every chosen and
 rejected response shares exactly the same audio and instruction.
+
+QLoRA GRPO starts from the same SFT adapter, samples candidates online, and
+logs each reward component, group advantage, policy/reference log-probability,
+KL term, probability ratio, clipping fraction, and reward diversity:
+
+```bash
+.venv/bin/python scripts/run_audio_llm_grpo.py \
+  --config configs/audio_llm/qwen2_audio_grpo_smoke.yaml
+```

@@ -19,6 +19,13 @@ from evaluation.instruction_metrics import (
 )
 from experiments.audio_llm.evaluate import _mean_metrics
 from experiments.audio_llm.dpo import dpo_loss, load_config as load_dpo_config
+from experiments.audio_llm.grpo import (
+    RewardConfig as AudioGRPORewardConfig,
+    grpo_loss,
+    group_advantages,
+    load_config as load_grpo_config,
+    reward_candidate,
+)
 from experiments.audio_llm.sft import _attach_lora, load_config
 from models.audio_llm.qwen2_audio import (
     mask_response_labels,
@@ -246,4 +253,38 @@ def test_audio_dpo_loss_is_differentiable_and_config_is_parseable() -> None:
     assert logit.item() == pytest.approx(0.1)
     assert policy.grad is not None
     assert config.training.sft_adapter_path.endswith("audio_llm_sft_smoke/adapter")
+    assert config.training.steps == 1
+
+
+def test_audio_grpo_reward_advantages_loss_and_config() -> None:
+    reward, components = reward_candidate(
+        task_type="display_format",
+        reference="call twenty one",
+        target="call 21.",
+        prediction="call 21.",
+        entities=("21",),
+        config=AudioGRPORewardConfig(),
+    )
+    advantages = group_advantages([reward, reward - 1.0])
+    policy = torch.tensor([-1.0, -2.0], requires_grad=True)
+    old = policy.detach().clone()
+    reference = torch.tensor([-1.5, -1.5])
+    loss, details = grpo_loss(
+        policy,
+        old,
+        reference,
+        advantages,
+        clip_epsilon=0.2,
+        kl_beta=0.02,
+    )
+    loss.backward()
+    config = load_grpo_config("configs/audio_llm/qwen2_audio_grpo_smoke.yaml")
+
+    assert components["instruction"] == 1.0
+    assert components["acoustic_gate_penalty"] == 0.0
+    assert advantages.tolist() == pytest.approx([1.0, -1.0], abs=1.0e-5)
+    assert details["ratio"].tolist() == pytest.approx([1.0, 1.0])
+    assert policy.grad is not None
+    assert config.training.num_generations == 4
+    assert config.training.max_sampling_attempts_per_step == 8
     assert config.training.steps == 1

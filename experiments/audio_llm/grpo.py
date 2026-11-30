@@ -1,0 +1,410 @@
+"""QLoRA GRPO for instruction-conditioned Qwen2-Audio."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import random
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+from tqdm.auto import tqdm
+import yaml
+
+from data_prep.instruction_dataset import HFAudioInstructionDataset, InstructionDatasetConfig
+from evaluation.instruction_metrics import instruction_metrics
+from experiments.audio_llm.sft import AudioLLMModelConfig
+from models.audio_llm import Qwen2AudioWrapper
+
+
+@dataclass
+class GRPOTrainingConfig:
+    sft_adapter_path: str = "outputs/audio_llm_sft_smoke/adapter"
+    steps: int | None = 1
+    epochs: int | None = None
+    learning_rate: float = 1.0e-6
+    num_generations: int = 4
+    max_sampling_attempts_per_step: int = 8
+    optimization_epochs: int = 1
+    clip_epsilon: float = 0.2
+    kl_beta: float = 0.02
+    max_grad_norm: float = 1.0
+    gradient_checkpointing: bool = True
+    length_normalize: bool = True
+
+
+@dataclass
+class GenerationConfig:
+    max_new_tokens: int = 96
+    temperature: float = 0.9
+    top_p: float = 0.95
+
+
+@dataclass
+class RewardConfig:
+    acoustic_wer_weight: float = 1.5
+    instruction_weight: float = 1.0
+    entity_weight: float = 0.5
+    insertion_weight: float = 0.5
+    unsupported_entity_weight: float = 0.5
+    max_wer: float = 1.0
+    acoustic_gate_penalty: float = 2.0
+
+
+@dataclass
+class GRPORuntimeConfig:
+    seed: int = 13
+    device: str = "cuda"
+    output_dir: str = "outputs/audio_llm_grpo_smoke"
+
+
+@dataclass
+class AudioLLMGRPOConfig:
+    model: AudioLLMModelConfig
+    dataset: InstructionDatasetConfig
+    training: GRPOTrainingConfig
+    generation: GenerationConfig
+    reward: RewardConfig
+    runtime: GRPORuntimeConfig
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model": asdict(self.model),
+            "dataset": asdict(self.dataset),
+            "training": asdict(self.training),
+            "generation": asdict(self.generation),
+            "reward": asdict(self.reward),
+            "runtime": asdict(self.runtime),
+        }
+
+
+def load_config(path: str | Path) -> AudioLLMGRPOConfig:
+    values = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    dataset_values = dict(values.get("dataset", {}))
+    if "task_types" in dataset_values:
+        dataset_values["task_types"] = tuple(dataset_values["task_types"])
+    return AudioLLMGRPOConfig(
+        model=AudioLLMModelConfig(**values.get("model", {})),
+        dataset=InstructionDatasetConfig(**dataset_values),
+        training=GRPOTrainingConfig(**values.get("training", {})),
+        generation=GenerationConfig(**values.get("generation", {})),
+        reward=RewardConfig(**values.get("reward", {})),
+        runtime=GRPORuntimeConfig(**values.get("runtime", {})),
+    )
+
+
+def group_advantages(rewards: Sequence[float], eps: float = 1.0e-6) -> torch.Tensor:
+    """Normalize rewards within one prompt group."""
+    values = torch.as_tensor(rewards, dtype=torch.float32)
+    if values.numel() < 2 or float(values.std(unbiased=False)) < eps:
+        return torch.zeros_like(values)
+    return (values - values.mean()) / (values.std(unbiased=False) + eps)
+
+
+def reward_candidate(
+    *,
+    task_type: str,
+    reference: str,
+    target: str,
+    prediction: str,
+    entities: Sequence[str],
+    config: RewardConfig,
+) -> tuple[float, dict[str, float]]:
+    """Score fidelity first, then instruction, entities, and unsupported content."""
+    metrics = instruction_metrics(
+        task_type=task_type,
+        reference=reference,
+        target=target,
+        prediction=prediction,
+        entities=entities,
+    )
+    fidelity_wer = float(metrics["target_wer"])
+    components = {
+        # The target is a deterministic transformation of the acoustic reference.
+        # This avoids penalizing requested changes such as "twenty one" -> "21".
+        "acoustic_fidelity": -config.acoustic_wer_weight * fidelity_wer,
+        "instruction": config.instruction_weight * float(metrics["instruction_compliance"]),
+        "entity": config.entity_weight * float(metrics["entity_f1"]),
+        "insertion_penalty": -config.insertion_weight * float(metrics["insertion_rate"]),
+        "unsupported_entity_penalty": (
+            -config.unsupported_entity_weight * float(metrics["unsupported_entity_rate"])
+        ),
+        "acoustic_gate_penalty": (
+            -config.acoustic_gate_penalty if fidelity_wer > config.max_wer else 0.0
+        ),
+        "fidelity_wer": fidelity_wer,
+    }
+    reward = sum(value for key, value in components.items() if key != "fidelity_wer")
+    return float(reward), {**components, **metrics}
+
+
+def grpo_loss(
+    policy_logps: torch.Tensor,
+    old_logps: torch.Tensor,
+    reference_logps: torch.Tensor,
+    advantages: torch.Tensor,
+    *,
+    clip_epsilon: float,
+    kl_beta: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute clipped group-relative policy loss plus reference KL penalty."""
+    if not (policy_logps.shape == old_logps.shape == reference_logps.shape == advantages.shape):
+        raise ValueError("GRPO tensors must have identical candidate shapes")
+    ratio = torch.exp(policy_logps - old_logps)
+    clipped_ratio = ratio.clamp(1.0 - clip_epsilon, 1.0 + clip_epsilon)
+    policy_loss = -torch.minimum(ratio * advantages, clipped_ratio * advantages).mean()
+    log_ratio = reference_logps - policy_logps
+    kl = (torch.exp(log_ratio) - log_ratio - 1.0).mean().clamp_min(0.0)
+    return policy_loss + kl_beta * kl, {
+        "policy_loss": policy_loss,
+        "kl": kl,
+        "ratio": ratio,
+    }
+
+
+def _load_trainable_adapter(wrapper: Qwen2AudioWrapper, config: AudioLLMGRPOConfig) -> None:
+    try:
+        from peft import PeftModel, prepare_model_for_kbit_training
+    except ImportError as error:  # pragma: no cover
+        raise ImportError("Install requirements-audio-llm.txt before GRPO") from error
+    adapter_path = Path(config.training.sft_adapter_path)
+    if not adapter_path.exists():
+        raise FileNotFoundError(f"Missing SFT adapter: {adapter_path}")
+    model = wrapper.model
+    if config.model.load_in_4bit:
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=config.training.gradient_checkpointing,
+        )
+    wrapper.model = PeftModel.from_pretrained(model, adapter_path, is_trainable=True)
+    if not hasattr(wrapper.model, "disable_adapter"):
+        raise RuntimeError("PEFT model cannot disable its adapter for reference scoring")
+    # PPO ratios compare current and recorded log-probabilities. Disable only
+    # adapter dropout so those distributions match, while retaining train mode
+    # and gradient checkpointing for the memory-intensive policy backward.
+    for name, module in wrapper.model.named_modules():
+        if "lora_dropout" in name and isinstance(module, torch.nn.Dropout):
+            module.p = 0.0
+
+
+def _reference_logps(
+    wrapper: Qwen2AudioWrapper,
+    audio: Any,
+    instruction: str,
+    candidates: Sequence[str],
+    *,
+    length_normalize: bool,
+) -> torch.Tensor:
+    was_training = wrapper.model.training
+    wrapper.model.eval()
+    with wrapper.model.disable_adapter(), torch.no_grad():
+        scores = wrapper.sequence_log_probs(
+            audio, instruction, candidates, length_normalize=length_normalize
+        )
+    wrapper.model.train(was_training)
+    return scores
+
+
+def _total_steps(config: GRPOTrainingConfig, dataset_size: int) -> int:
+    if config.steps is not None and config.epochs is not None:
+        raise ValueError("Set only training.steps or training.epochs")
+    if config.steps is not None:
+        if config.steps <= 0:
+            raise ValueError("training.steps must be positive")
+        return config.steps
+    if config.epochs is None or config.epochs <= 0:
+        raise ValueError("Set a positive training.steps or training.epochs")
+    return math.ceil(dataset_size * config.epochs)
+
+
+def train(config: AudioLLMGRPOConfig) -> Path:
+    if config.training.num_generations < 2:
+        raise ValueError("num_generations must be at least two")
+    if config.training.optimization_epochs <= 0:
+        raise ValueError("optimization_epochs must be positive")
+    if config.training.max_sampling_attempts_per_step <= 0:
+        raise ValueError("max_sampling_attempts_per_step must be positive")
+    random.seed(config.runtime.seed)
+    np.random.seed(config.runtime.seed)
+    torch.manual_seed(config.runtime.seed)
+    dataset = HFAudioInstructionDataset(config.dataset, seed=config.runtime.seed)
+    wrapper = Qwen2AudioWrapper(
+        config.model.name,
+        device=config.runtime.device,
+        dtype=config.model.dtype,
+        load_in_4bit=config.model.load_in_4bit,
+        freeze_audio_encoder=config.model.freeze_audio_encoder,
+    )
+    _load_trainable_adapter(wrapper, config)
+    trainable = [parameter for parameter in wrapper.model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=config.training.learning_rate)
+    output_dir = Path(config.runtime.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "resolved_config.yaml").write_text(
+        yaml.safe_dump(config.as_dict(), sort_keys=False), encoding="utf-8"
+    )
+    total_steps = _total_steps(config.training, len(dataset))
+    order = list(range(len(dataset)))
+    random.Random(config.runtime.seed).shuffle(order)
+    log_path = output_dir / "training_log.jsonl"
+    sample_path = output_dir / "generation_groups.jsonl"
+    progress = tqdm(total=total_steps, desc="Audio LLM QLoRA GRPO", unit="step")
+    with log_path.open("w", encoding="utf-8") as log_file, sample_path.open(
+        "w", encoding="utf-8"
+    ) as sample_file:
+        optimizer_step = 0
+        sample_attempt = 0
+        max_attempts = total_steps * config.training.max_sampling_attempts_per_step
+        while optimizer_step < total_steps and sample_attempt < max_attempts:
+            example = dataset[order[sample_attempt % len(order)]]
+            wrapper.model.eval()
+            candidates = [
+                wrapper.generate(
+                    example.audio,
+                    example.instruction,
+                    max_new_tokens=config.generation.max_new_tokens,
+                    do_sample=True,
+                    temperature=config.generation.temperature,
+                    top_p=config.generation.top_p,
+                )
+                for _ in range(config.training.num_generations)
+            ]
+            scored = [
+                reward_candidate(
+                    task_type=example.task_type,
+                    reference=example.reference,
+                    target=example.response,
+                    prediction=candidate,
+                    entities=example.entities,
+                    config=config.reward,
+                )
+                for candidate in candidates
+            ]
+            rewards = [value[0] for value in scored]
+            advantages = group_advantages(rewards).to(wrapper.device)
+            wrapper.model.eval()
+            with torch.no_grad():
+                old_logps = wrapper.sequence_log_probs(
+                    example.audio,
+                    example.instruction,
+                    candidates,
+                    length_normalize=config.training.length_normalize,
+                )
+            reference_logps = _reference_logps(
+                wrapper,
+                example.audio,
+                example.instruction,
+                candidates,
+                length_normalize=config.training.length_normalize,
+            )
+            sample_record = {
+                "sample_attempt": sample_attempt,
+                "sample_id": example.sample_id,
+                "task_type": example.task_type,
+                "instruction": example.instruction,
+                "reference": example.reference,
+                "target": example.response,
+                "candidates": candidates,
+                "rewards": rewards,
+                "reward_components": [value[1] for value in scored],
+                "advantages": [float(value) for value in advantages.cpu()],
+                "old_policy_logps": [float(value) for value in old_logps.cpu()],
+                "reference_logps": [float(value) for value in reference_logps.cpu()],
+                "unique_candidates": len(set(candidates)),
+                "unique_rewards": len({round(value, 8) for value in rewards}),
+                "accepted": bool(torch.count_nonzero(advantages).item()),
+            }
+            sample_file.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
+            sample_file.flush()
+            if not sample_record["accepted"]:
+                progress.set_postfix(status="skipped: no reward variance")
+                sample_attempt += 1
+                continue
+
+            for optimization_epoch in range(config.training.optimization_epochs):
+                wrapper.model.train()
+                optimizer.zero_grad(set_to_none=True)
+                policy_logps = wrapper.sequence_log_probs(
+                    example.audio,
+                    example.instruction,
+                    candidates,
+                    length_normalize=config.training.length_normalize,
+                )
+                loss, details = grpo_loss(
+                    policy_logps,
+                    old_logps,
+                    reference_logps,
+                    advantages,
+                    clip_epsilon=config.training.clip_epsilon,
+                    kl_beta=config.training.kl_beta,
+                )
+                loss.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    trainable, config.training.max_grad_norm
+                )
+                optimizer.step()
+                ratio = details["ratio"].detach()
+                record: dict[str, Any] = {
+                    "optimizer_step": optimizer_step,
+                    "optimization_epoch": optimization_epoch,
+                    "sample_id": example.sample_id,
+                    "loss": float(loss.detach().cpu()),
+                    "policy_loss": float(details["policy_loss"].detach().cpu()),
+                    "kl": float(details["kl"].detach().cpu()),
+                    "mean_reward": float(np.mean(rewards)),
+                    "reward_std": float(np.std(rewards)),
+                    "reward_min": float(np.min(rewards)),
+                    "reward_max": float(np.max(rewards)),
+                    "unique_candidates": sample_record["unique_candidates"],
+                    "unique_rewards": sample_record["unique_rewards"],
+                    "mean_ratio": float(ratio.mean().cpu()),
+                    "ratio_min": float(ratio.min().cpu()),
+                    "ratio_max": float(ratio.max().cpu()),
+                    "clip_fraction": float(
+                        ((ratio < 1.0 - config.training.clip_epsilon) | (ratio > 1.0 + config.training.clip_epsilon))
+                        .float()
+                        .mean()
+                        .cpu()
+                    ),
+                    "grad_norm": float(grad_norm.detach().cpu()),
+                    "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                }
+                if torch.cuda.is_available():
+                    record["gpu_peak_memory_allocated_gb"] = torch.cuda.max_memory_allocated() / 1024**3
+                log_file.write(json.dumps(record) + "\n")
+                log_file.flush()
+            progress.update()
+            progress.set_postfix(
+                loss=f"{record['loss']:.4f}",
+                reward=f"{record['mean_reward']:.3f}",
+                kl=f"{record['kl']:.4f}",
+            )
+            optimizer_step += 1
+            sample_attempt += 1
+        if optimizer_step < total_steps:
+            raise RuntimeError(
+                "GRPO exhausted max_sampling_attempts_per_step before finding enough "
+                "groups with reward variance"
+            )
+    progress.close()
+    adapter_dir = output_dir / "adapter"
+    wrapper.model.save_pretrained(adapter_dir)
+    wrapper.processor.save_pretrained(adapter_dir)
+    return adapter_dir
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="configs/audio_llm/qwen2_audio_grpo_smoke.yaml")
+    args = parser.parse_args(argv)
+    adapter_dir = train(load_config(args.config))
+    print(f"Saved GRPO adapter to {adapter_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
