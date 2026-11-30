@@ -138,3 +138,28 @@ def main(mode: str = "fallback", seed: int = 13):
     connection = check_wandb.remote()
     print(json.dumps({"wandb_connection": connection}), flush=True)
     print(json.dumps(pilot.remote(values, revision), indent=2))
+
+
+@app.function(image=tracking_image, timeout=3000, retries=0)
+def remaining_controls(values, revision):
+    import copy
+    print(json.dumps({'dependencies': check_dependencies.remote()}), flush=True)
+    print(json.dumps({'wandb': check_wandb.remote()}), flush=True)
+    results = []
+    for mode in ('mixed', 'fallback'):
+        config = copy.deepcopy(values)
+        config['training']['mode'] = mode
+        result = pilot.remote(config, revision)
+        results.append(result)
+        print(json.dumps(result), flush=True)
+    return results
+
+
+@app.local_entrypoint()
+def remaining():
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip():
+        raise RuntimeError('Commit source before launching')
+    values = json.loads((ROOT / 'configs/reward_ties_pilot.json').read_text())
+    call = remaining_controls.spawn(values, revision)
+    print(json.dumps({'cloud_coordinator_call_id': call.object_id}), flush=True)
