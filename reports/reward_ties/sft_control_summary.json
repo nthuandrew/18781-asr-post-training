@@ -1,0 +1,25 @@
+{
+  "run_id": "sft-13-20261130-061435-124c08",
+  "mode": "sft",
+  "processed": 64,
+  "updates": 32,
+  "usable_ratio": null,
+  "fallback_count": 0,
+  "training_seconds": 49.461579371999996,
+  "elapsed_seconds": 86.76812931,
+  "stopped_by_time": false,
+  "evaluation": {
+    "wer": 0.1643077850518412,
+    "format_compliance": 0.6666666666666665,
+    "harmful_edit_rate": 0.14795679256384348,
+    "number_normalized_wer": 0.15895064219469834
+  },
+  "baseline_evaluation": {
+    "label": "base",
+    "update": 0,
+    "wer": 0.16216492790898407,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.1467548694869204,
+    "number_normalized_wer": 0.15903992790898408
+  }
+}

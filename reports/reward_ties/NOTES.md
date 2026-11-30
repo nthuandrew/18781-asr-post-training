@@ -201,3 +201,5 @@ checkpoint cadence coincided. For subsequent runs, save once for either event,
 use 32-sample checkpoint cadence and 16-update validation cadence, and explicitly
 log checkpoint bytes/time. The in-flight pilot keeps its original configuration;
 all later matched controls must use the same revised schedule for fair timing.
+
+SFT control 643j8pmw completed: 64 examples, 32 updates, normalized validation WER 15.904% -> 15.895%, raw WER 16.216% -> 16.431%. Format proxy 67.708% -> 66.667%. Training phase 49.46s; recorded elapsed before final evaluation 86.77s. Tiny validation differences do not establish improvement. Next run is the matched GRPO control.

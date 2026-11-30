@@ -2,7 +2,7 @@
 
 - [x] End-to-end pilot: online W&B, real gradients, checkpoint reload and validation.
 - [x] Reduce checkpoint overhead; use the same revised schedule for subsequent controls.
-- [ ] Run preprocessed SFT control on 64 training / 32 fixed validation examples, seed 13.
+- [x] Run preprocessed SFT control on 64 training / 32 fixed validation examples, seed 13.
 - [ ] Run matched GRPO, fixed mixed loss, and adaptive fallback with the same configuration.
 - [ ] Compare fidelity, format proxy, usable groups, fallback counts and actual wall time.
 - [ ] Audit tied groups: distinguish equivalent formatting from lexically different equal-WER outputs.
