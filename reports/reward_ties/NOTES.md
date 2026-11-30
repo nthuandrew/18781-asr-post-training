@@ -203,3 +203,5 @@ log checkpoint bytes/time. The in-flight pilot keeps its original configuration;
 all later matched controls must use the same revised schedule for fair timing.
 
 SFT control 643j8pmw completed: 64 examples, 32 updates, normalized validation WER 15.904% -> 15.895%, raw WER 16.216% -> 16.431%. Format proxy 67.708% -> 66.667%. Training phase 49.46s; recorded elapsed before final evaluation 86.77s. Tiny validation differences do not establish improvement. Next run is the matched GRPO control.
+
+GRPO control sx4ir7ci completed: 64 examples, 30 updates, usable groups 78.125%. Normalized WER 15.904% -> 16.069%, format proxy 67.708% -> 68.750%, training phase 104.18s. SFT control normalized WER 15.895% at 49.46s. No demonstrated GRPO fidelity or efficiency advantage on this small validation subset. Proceed to mixed and matched adaptive controls; avoid superiority claims from 32 examples.

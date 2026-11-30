@@ -1,0 +1,25 @@
+{
+  "run_id": "grpo-13-20261130-063425-521ebe",
+  "mode": "grpo",
+  "processed": 64,
+  "updates": 30,
+  "usable_ratio": 0.78125,
+  "fallback_count": 0,
+  "training_seconds": 104.18130841600001,
+  "elapsed_seconds": 152.85026811400002,
+  "stopped_by_time": false,
+  "evaluation": {
+    "wer": 0.16381009986665604,
+    "format_compliance": 0.6875,
+    "harmful_edit_rate": 0.14669825716807983,
+    "number_normalized_wer": 0.16068509986665602
+  },
+  "baseline_evaluation": {
+    "label": "base",
+    "update": 0,
+    "wer": 0.16216492790898407,
+    "format_compliance": 0.6770833333333333,
+    "harmful_edit_rate": 0.1467548694869204,
+    "number_normalized_wer": 0.15903992790898408
+  }
+}
