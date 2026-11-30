@@ -17,7 +17,7 @@ import torch.nn.functional as F
 import yaml
 from datasets import Audio, load_dataset
 from espnet2.bin.s2t_inference import Speech2Text
-from espnet2.legacy.nets.pytorch_backend.nets_utils import pad_list
+from espnet.nets.pytorch_backend.nets_utils import pad_list
 from espnet2.train.preprocessor import S2TPreprocessor
 from tqdm.auto import tqdm
 
