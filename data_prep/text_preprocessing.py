@@ -114,9 +114,144 @@ def _parse_cardinal(tokens: list[str]) -> int | None:
     return total + current if saw_number else None
 
 
+def _number_token_class(token: str) -> str | None:
+    """Classify a number word for English cardinal grammar."""
+    if token in _ORDINALS:
+        return "ordinal"
+    if token in _DECADES:
+        return "decade"
+    if token == "hundred":
+        return "hundred"
+    if token in _SCALES:
+        return "scale"
+    if token in _TENS:
+        return "tens"
+    if token in _SMALL:
+        return "unit" if _SMALL[token] < 10 else "teen"
+    return None
+
+
+# Which classes may continue a cardinal. English composes down a descending
+# magnitude chain, so "twenty five" is 20+5 while "seven forty seven" is two
+# separate numbers rather than 54, and "nine eleven" is 9 and 11 rather than 20.
+_MAY_FOLLOW: dict[str | None, set[str]] = {
+    None: {"unit", "teen", "tens", "hundred", "scale", "decade", "ordinal"},
+    "unit": {"hundred", "scale", "ordinal"},
+    "teen": {"hundred", "scale", "ordinal"},
+    "tens": {"unit", "hundred", "scale", "ordinal"},
+    "hundred": {"unit", "teen", "tens", "scale", "ordinal"},
+    "scale": {"unit", "teen", "tens", "hundred", "scale", "ordinal"},
+    "decade": set(),
+    "ordinal": set(),
+}
+
+
+def _year_group_length(tokens: list[str], start: int) -> int:
+    """Length of a spoken-year group at ``start``, or 0 when none applies.
+
+    Years break the descending-magnitude rule on purpose: "nineteen ninety six"
+    is 1996, not 19 and 96, and "nineteen forty" is 1940 rather than 19 and 40.
+    """
+    head = tokens[start]
+    remaining = len(tokens) - start
+    if head in {"eighteen", "nineteen"}:
+        if (
+            remaining >= 3
+            and tokens[start + 1] in _TENS
+            and tokens[start + 2] in _SMALL
+            and _SMALL[tokens[start + 2]] < 10
+        ):
+            return 3
+        if remaining >= 2 and (
+            tokens[start + 1] in _DECADES
+            or tokens[start + 1] in _TENS
+            or tokens[start + 1] in _SMALL
+        ):
+            return 2
+    if head == "twenty" and remaining >= 2 and tokens[start + 1] == "twenty":
+        return 2
+    return 0
+
+
+def _render_number_groups(span: list[str]) -> list[str] | None:
+    """Split a run of number words into valid cardinals and render each."""
+    rendered: list[str] = []
+    group: list[str] = []
+    last_class: str | None = None
+    last_scale: int | None = None
+
+    def flush() -> bool:
+        nonlocal group, last_class, last_scale
+        if not group:
+            return True
+        text = _render_number_span(group)
+        if text is None:
+            return False
+        rendered.append(text)
+        group = []
+        last_class = None
+        last_scale = None
+        return True
+
+    index = 0
+    while index < len(span):
+        token = span[index]
+
+        if token == "and":
+            following = span[index + 1] if index + 1 < len(span) else None
+            following_class = _number_token_class(following) if following else None
+            if group and following_class in _MAY_FOLLOW[last_class]:
+                group.append(token)
+                index += 1
+                continue
+            if not flush():
+                return None
+            rendered.append("and")
+            index += 1
+            continue
+
+        year_length = _year_group_length(span, index)
+        if year_length:
+            if not flush():
+                return None
+            group = span[index : index + year_length]
+            if not flush():
+                return None
+            index += year_length
+            continue
+
+        token_class = _number_token_class(token)
+        if token_class is None:
+            return None
+
+        allowed = token_class in _MAY_FOLLOW[last_class]
+        if allowed and token_class == "scale" and last_scale is not None:
+            allowed = _SCALES[token] < last_scale
+        if not allowed and not flush():
+            return None
+
+        group.append(token)
+        last_class = token_class
+        if token_class == "scale":
+            last_scale = _SCALES[token]
+        index += 1
+
+    if not flush():
+        return None
+    return rendered
+
+
 def _render_number_span(tokens: list[str]) -> str | None:
     # Common spoken-year and decade forms need different composition from
     # ordinary cardinals: "nineteen forty" is 1940, not 59.
+    if (
+        len(tokens) == 3
+        and tokens[0] in {"eighteen", "nineteen"}
+        and tokens[1] in _TENS
+        and tokens[2] in _SMALL
+        and _SMALL[tokens[2]] < 10
+    ):
+        return str(_SMALL[tokens[0]] * 100 + _TENS[tokens[1]] + _SMALL[tokens[2]])
     if len(tokens) == 2 and tokens[0] in {"eighteen", "nineteen"}:
         if tokens[1] in _DECADES:
             return f"{_SMALL[tokens[0]] * 100 + _DECADES[tokens[1]]}s"
@@ -171,11 +306,11 @@ def inverse_normalize_number_words(text: str) -> str:
                 continue
             break
         span = [word.lower() for word in words[index:end]]
-        rendered = _render_number_span(span)
+        rendered = _render_number_groups(span)
         if rendered is None:
             output.extend(words[index:end])
         else:
-            output.append(rendered)
+            output.extend(rendered)
         index = end
     return " ".join(output)
 
