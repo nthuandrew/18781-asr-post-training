@@ -2,6 +2,14 @@
 
 Audit date: 2026-12-01 UTC. No files in `11752_project` were modified.
 
+The current host is EC2 instance `i-01820e69ac2549eeb`, type `g5.xlarge`, in
+`us-east-2c`. Its 100 GB root device is EBS volume
+`vol-006d1426986f25803`; its separate 232.8 GB device identifies itself as
+`Amazon EC2 NVMe Instance Storage` and backs `/opt/dlami/nvme`. The instance
+role is not authorized to call `ec2:DescribeInstances`, so the root volume's
+`DeleteOnTermination` setting must be checked in the EC2 console before any
+terminate/replace operation.
+
 ## Stop condition
 
 Do **not** stop, terminate, or change the instance type until the unique data
@@ -95,9 +103,12 @@ archived if they matter.
 7. On the new machine, restore/mount durable data, recreate the symlinks,
    reinstall the environment, and run tests before starting the full cycle.
 
-For the committed Qwen2.5-Omni-3B QLoRA experiment, one 48 GB GPU and 128 GB
-system RAM is comfortable; an A100/H100 80 GB provides more headroom and
-faster evaluation/GRPO. Moving to Qwen3-Omni-30B is a separate model-scale
+For the committed Qwen2.5-Omni-3B QLoRA experiment, `g6e.4xlarge` is the
+moderate upgrade (one L40S-class 44 GiB GPU and 128 GiB system RAM).
+`p5.4xlarge` is the preferred fast profile if quota and capacity permit (one
+H100 80 GB GPU and 256 GiB system RAM). In either case, attach at least a
+500 GB durable EBS data volume; do not use the new instance-store disk as the
+only home of project data. Moving to Qwen3-Omni-30B is a separate model-scale
 experiment and likely requires multiple 80 GB GPUs; it should not be mixed
 into the first full run because that would change both training scale and
 model family at once.
