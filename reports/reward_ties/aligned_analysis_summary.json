@@ -1,0 +1,211 @@
+{
+  "examples": 394,
+  "unique_reference_keys": 150,
+  "metrics": {
+    "frozen": {
+      "wer": {
+        "mean": 0.08747624399027033,
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "mean": 0.08386464001430806,
+        "examples": 394
+      },
+      "number_value_exact": {
+        "mean": 0.8494623655913979,
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "mean": 0.6086956521739131,
+        "examples": 46
+      },
+      "digit_style_given_correct_value": {
+        "mean": 0.7567567567567568,
+        "examples": 37
+      },
+      "punctuation": {
+        "matches": 663,
+        "reference": 892,
+        "predicted": 881,
+        "f1": 0.7478849407783418
+      }
+    },
+    "raw_sft": {
+      "wer": {
+        "mean": 0.08392595639364214,
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "mean": 0.08238327421425488,
+        "examples": 394
+      },
+      "number_value_exact": {
+        "mean": 0.8064516129032258,
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "mean": 0.6739130434782609,
+        "examples": 46
+      },
+      "digit_style_given_correct_value": {
+        "mean": 0.9117647058823529,
+        "examples": 34
+      },
+      "punctuation": {
+        "matches": 39,
+        "reference": 892,
+        "predicted": 48,
+        "f1": 0.08297872340425531
+      }
+    },
+    "preprocessed_sft": {
+      "wer": {
+        "mean": 0.08750616827087408,
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "mean": 0.08220317393025563,
+        "examples": 394
+      },
+      "number_value_exact": {
+        "mean": 0.7849462365591398,
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "mean": 0.5652173913043478,
+        "examples": 46
+      },
+      "digit_style_given_correct_value": {
+        "mean": 0.7428571428571429,
+        "examples": 35
+      },
+      "punctuation": {
+        "matches": 384,
+        "reference": 892,
+        "predicted": 431,
+        "f1": 0.5804988662131519
+      }
+    }
+  },
+  "paired_deltas": {
+    "raw_sft_minus_frozen": {
+      "wer": {
+        "delta": -0.003550287596628189,
+        "ci95": [
+          -0.008129957224290987,
+          0.0008853702775651611
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": -0.0014813658000531775,
+        "ci95": [
+          -0.005513158180633396,
+          0.002373395375206745
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": -0.043010752688172046,
+        "ci95": [
+          -0.10752688172043011,
+          0.021505376344086023
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": 0.06521739130434782,
+        "ci95": [
+          -0.08695652173913043,
+          0.21739130434782608
+        ],
+        "examples": 46
+      }
+    },
+    "preprocessed_sft_minus_frozen": {
+      "wer": {
+        "delta": 2.9924280603751616e-05,
+        "ci95": [
+          -0.004513095656686156,
+          0.00433320152049358
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": -0.001661466084052436,
+        "ci95": [
+          -0.00518100618207621,
+          0.0016708946632900384
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": -0.06451612903225806,
+        "ci95": [
+          -0.12903225806451613,
+          0.010752688172043012
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": -0.043478260869565216,
+        "ci95": [
+          -0.21739130434782608,
+          0.13043478260869565
+        ],
+        "examples": 46
+      }
+    },
+    "preprocessed_sft_minus_raw_sft": {
+      "wer": {
+        "delta": 0.0035802118772319405,
+        "ci95": [
+          0.0003313893345332695,
+          0.006757166964749855
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": -0.00018010028399925848,
+        "ci95": [
+          -0.0027931077063173943,
+          0.002233099723495265
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": -0.021505376344086023,
+        "ci95": [
+          -0.07526881720430108,
+          0.03225806451612903
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": -0.10869565217391304,
+        "ci95": [
+          -0.2391304347826087,
+          0.021739130434782608
+        ],
+        "examples": 46
+      }
+    }
+  },
+  "mbr_training_diagnostic": {
+    "examples": 64,
+    "top1_wer": 0.09010902262739645,
+    "mbr_wer": 0.08623181773251064,
+    "oracle_wer": 0.059403877544837905,
+    "paired_mbr_minus_top1": {
+      "delta": -0.003877204894885816,
+      "ci95": [
+        -0.008978548863417285,
+        0.000823498048004627
+      ],
+      "examples": 64
+    },
+    "changed": 13,
+    "improved": 7,
+    "regressed": 2
+  }
+}

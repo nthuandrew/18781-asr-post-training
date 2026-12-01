@@ -1,0 +1,256 @@
+{
+  "model": "espnet/owsm_v4_small_370M",
+  "split": "validation",
+  "beams": {
+    "4": {
+      "examples": 394,
+      "top1_wer": 0.08735653964377864,
+      "mbr_wer": 0.08826875212138811,
+      "oracle_wer": 0.06712717203530694,
+      "paired_mbr_minus_top1": {
+        "delta": 0.0009122124776094722,
+        "ci95": [
+          -0.0007849448381983258,
+          0.0027163465796310026
+        ],
+        "examples": 394
+      },
+      "mean_decode_seconds": 0.5394729005913705,
+      "top1": {
+        "wer": {
+          "mean": 0.08735653964377864,
+          "examples": 394
+        },
+        "number_normalized_wer": {
+          "mean": 0.08332280008902054,
+          "examples": 394
+        },
+        "number_value_exact": {
+          "mean": 0.8279569892473119,
+          "examples": 93
+        },
+        "digit_joint_exact": {
+          "mean": 0.5,
+          "examples": 46
+        },
+        "digit_style_given_correct_value": {
+          "mean": 0.6571428571428571,
+          "examples": 35
+        },
+        "punctuation": {
+          "matches": 652,
+          "reference": 892,
+          "predicted": 859,
+          "f1": 0.7447173043974872
+        },
+        "mean_selection_seconds": 3.864644675208377e-07
+      },
+      "mbr": {
+        "wer": {
+          "mean": 0.08826875212138811,
+          "examples": 394
+        },
+        "number_normalized_wer": {
+          "mean": 0.08408571426863061,
+          "examples": 394
+        },
+        "number_value_exact": {
+          "mean": 0.8279569892473119,
+          "examples": 93
+        },
+        "digit_joint_exact": {
+          "mean": 0.5,
+          "examples": 46
+        },
+        "digit_style_given_correct_value": {
+          "mean": 0.6571428571428571,
+          "examples": 35
+        },
+        "punctuation": {
+          "matches": 661,
+          "reference": 892,
+          "predicted": 870,
+          "f1": 0.7502837684449489
+        },
+        "mean_selection_seconds": 0.0008601362868023271
+      }
+    },
+    "16": {
+      "examples": 394,
+      "top1_wer": 0.08745818515847475,
+      "mbr_wer": 0.08671858370578504,
+      "oracle_wer": 0.04993990236236403,
+      "paired_mbr_minus_top1": {
+        "delta": -0.0007396014526897055,
+        "ci95": [
+          -0.0031529363735017346,
+          0.0018255480530882668
+        ],
+        "examples": 394
+      },
+      "mean_decode_seconds": 0.8366290699213201,
+      "top1": {
+        "wer": {
+          "mean": 0.08745818515847475,
+          "examples": 394
+        },
+        "number_normalized_wer": {
+          "mean": 0.08370645349993774,
+          "examples": 394
+        },
+        "number_value_exact": {
+          "mean": 0.8279569892473119,
+          "examples": 93
+        },
+        "digit_joint_exact": {
+          "mean": 0.5,
+          "examples": 46
+        },
+        "digit_style_given_correct_value": {
+          "mean": 0.6571428571428571,
+          "examples": 35
+        },
+        "punctuation": {
+          "matches": 642,
+          "reference": 892,
+          "predicted": 835,
+          "f1": 0.7434858135495078
+        },
+        "mean_selection_seconds": 5.740329935562221e-07
+      },
+      "mbr": {
+        "wer": {
+          "mean": 0.08671858370578504,
+          "examples": 394
+        },
+        "number_normalized_wer": {
+          "mean": 0.08273390779215616,
+          "examples": 394
+        },
+        "number_value_exact": {
+          "mean": 0.8172043010752689,
+          "examples": 93
+        },
+        "digit_joint_exact": {
+          "mean": 0.5434782608695652,
+          "examples": 46
+        },
+        "digit_style_given_correct_value": {
+          "mean": 0.7352941176470589,
+          "examples": 34
+        },
+        "punctuation": {
+          "matches": 658,
+          "reference": 892,
+          "predicted": 860,
+          "f1": 0.7511415525114156
+        },
+        "mean_selection_seconds": 0.013392574682744605
+      }
+    }
+  },
+  "paired_minus_beam4_top1": {
+    "beam4_mbr": {
+      "wer": {
+        "delta": 0.0009122124776094722,
+        "ci95": [
+          -0.0007849448381983258,
+          0.0027163465796310026
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": 0.0007629141796100694,
+        "ci95": [
+          -0.000855105978828263,
+          0.0024018041431821666
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ],
+        "examples": 46
+      }
+    },
+    "beam16_top1": {
+      "wer": {
+        "delta": 0.00010164551469611237,
+        "ci95": [
+          -0.0012371417828270627,
+          0.0015412286801676028
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": 0.0003836534109172063,
+        "ci95": [
+          -0.0007289348844122059,
+          0.001726502374324545
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ],
+        "examples": 46
+      }
+    },
+    "beam16_mbr": {
+      "wer": {
+        "delta": -0.0006379559379935931,
+        "ci95": [
+          -0.003065049830808249,
+          0.0021829102601136218
+        ],
+        "examples": 394
+      },
+      "number_normalized_wer": {
+        "delta": -0.0005888922968643845,
+        "ci95": [
+          -0.002996461309342131,
+          0.002170374323807535
+        ],
+        "examples": 394
+      },
+      "number_value_exact": {
+        "delta": -0.010752688172043012,
+        "ci95": [
+          -0.043010752688172046,
+          0.0
+        ],
+        "examples": 93
+      },
+      "digit_joint_exact": {
+        "delta": 0.043478260869565216,
+        "ci95": [
+          -0.043478260869565216,
+          0.13043478260869565
+        ],
+        "examples": 46
+      }
+    }
+  }
+}

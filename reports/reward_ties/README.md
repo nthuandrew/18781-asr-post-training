@@ -1,4 +1,14 @@
-# Reward ties: minimal experiment
+# ASR reward ties and follow-up experiments
+
+Start with the [experiment report](EXPERIMENT_CLOSEOUT.md) for the abstract, results tables, interpretation, and evaluation limits.
+
+- [Aligned baseline and diagnostic data](aligned_analysis_summary.json)
+- [Native display SFT data](display_sft_summary.json)
+- [Held-out MBR data](heldout_mbr_summary.json)
+- [Reward and error audit](ERROR_AND_REWARD_AUDIT.md)
+- [Run status and artifact locations](CURRENT_STATUS.md)
+
+## Pilot reproduction
 
 From the repository root:
 
