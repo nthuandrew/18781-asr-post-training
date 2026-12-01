@@ -24,6 +24,7 @@ training:
   epochs: null
   learning_rate: 5.0e-7
   num_generations: 8
+  logprob_micro_batch_size: 2
   max_sampling_attempts_per_step: 8
   optimization_epochs: 1
   clip_epsilon: 0.2

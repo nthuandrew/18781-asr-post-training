@@ -36,6 +36,7 @@ class GRPOTrainingConfig:
     epochs: int | None = None
     learning_rate: float = 1.0e-6
     num_generations: int = 4
+    logprob_micro_batch_size: int = 2
     max_sampling_attempts_per_step: int = 8
     optimization_epochs: int = 1
     clip_epsilon: float = 0.2
@@ -259,23 +260,65 @@ def _reference_logps(
     *,
     length_normalize: bool,
     reference_model: str,
+    micro_batch_size: int,
 ) -> torch.Tensor:
     was_training = wrapper.model.training
     wrapper.model.eval()
     if reference_model == "sft_adapter":
         wrapper.model.set_adapter("reference", inference_mode=True)
         with torch.no_grad():
-            scores = wrapper.sequence_log_probs(
-                audio, instruction, candidates, length_normalize=length_normalize
+            scores = _sequence_logps_in_micro_batches(
+                wrapper,
+                audio,
+                instruction,
+                candidates,
+                length_normalize=length_normalize,
+                micro_batch_size=micro_batch_size,
             )
         wrapper.model.set_adapter("default", inference_mode=False)
     else:
         with wrapper.model.disable_adapter(), torch.no_grad():
-            scores = wrapper.sequence_log_probs(
-                audio, instruction, candidates, length_normalize=length_normalize
+            scores = _sequence_logps_in_micro_batches(
+                wrapper,
+                audio,
+                instruction,
+                candidates,
+                length_normalize=length_normalize,
+                micro_batch_size=micro_batch_size,
             )
     wrapper.model.train(was_training)
     return scores
+
+
+def _candidate_slices(candidate_count: int, micro_batch_size: int) -> list[slice]:
+    if micro_batch_size <= 0:
+        raise ValueError("logprob_micro_batch_size must be positive")
+    return [
+        slice(start, min(start + micro_batch_size, candidate_count))
+        for start in range(0, candidate_count, micro_batch_size)
+    ]
+
+
+def _sequence_logps_in_micro_batches(
+    wrapper: Qwen2AudioWrapper,
+    audio: Any,
+    instruction: str,
+    candidates: Sequence[str],
+    *,
+    length_normalize: bool,
+    micro_batch_size: int,
+) -> torch.Tensor:
+    """Score candidates in bounded batches; intended for no-gradient passes."""
+    scores = [
+        wrapper.sequence_log_probs(
+            audio,
+            instruction,
+            candidates[candidate_slice],
+            length_normalize=length_normalize,
+        )
+        for candidate_slice in _candidate_slices(len(candidates), micro_batch_size)
+    ]
+    return torch.cat(scores)
 
 
 def _total_steps(config: GRPOTrainingConfig, dataset_size: int) -> int:
@@ -293,6 +336,8 @@ def _total_steps(config: GRPOTrainingConfig, dataset_size: int) -> int:
 def train(config: AudioLLMGRPOConfig) -> Path:
     if config.training.num_generations < 2:
         raise ValueError("num_generations must be at least two")
+    if config.training.logprob_micro_batch_size <= 0:
+        raise ValueError("logprob_micro_batch_size must be positive")
     if config.training.optimization_epochs <= 0:
         raise ValueError("optimization_epochs must be positive")
     if config.training.max_sampling_attempts_per_step <= 0:
@@ -357,11 +402,13 @@ def train(config: AudioLLMGRPOConfig) -> Path:
             advantages = group_advantages(rewards).to(wrapper.device)
             wrapper.model.eval()
             with torch.no_grad():
-                old_logps = wrapper.sequence_log_probs(
+                old_logps = _sequence_logps_in_micro_batches(
+                    wrapper,
                     example.audio,
                     example.instruction,
                     candidates,
                     length_normalize=config.training.length_normalize,
+                    micro_batch_size=config.training.logprob_micro_batch_size,
                 )
             reference_logps = _reference_logps(
                 wrapper,
@@ -370,6 +417,7 @@ def train(config: AudioLLMGRPOConfig) -> Path:
                 candidates,
                 length_normalize=config.training.length_normalize,
                 reference_model=config.training.reference_model,
+                micro_batch_size=config.training.logprob_micro_batch_size,
             )
             sample_record = {
                 "sample_attempt": sample_attempt,
@@ -398,33 +446,47 @@ def train(config: AudioLLMGRPOConfig) -> Path:
             for optimization_epoch in range(config.training.optimization_epochs):
                 wrapper.model.train()
                 optimizer.zero_grad(set_to_none=True)
-                policy_logps = wrapper.sequence_log_probs(
-                    example.audio,
-                    example.instruction,
-                    candidates,
-                    length_normalize=config.training.length_normalize,
-                )
-                loss, details = grpo_loss(
-                    policy_logps,
-                    old_logps,
-                    reference_logps,
-                    advantages,
-                    clip_epsilon=config.training.clip_epsilon,
-                    kl_beta=config.training.kl_beta,
-                )
-                loss.backward()
+                loss_value = 0.0
+                policy_loss_value = 0.0
+                kl_value = 0.0
+                ratios: list[torch.Tensor] = []
+                for candidate_slice in _candidate_slices(
+                    len(candidates), config.training.logprob_micro_batch_size
+                ):
+                    policy_logps = wrapper.sequence_log_probs(
+                        example.audio,
+                        example.instruction,
+                        candidates[candidate_slice],
+                        length_normalize=config.training.length_normalize,
+                    )
+                    chunk_loss, chunk_details = grpo_loss(
+                        policy_logps,
+                        old_logps[candidate_slice],
+                        reference_logps[candidate_slice],
+                        advantages[candidate_slice],
+                        clip_epsilon=config.training.clip_epsilon,
+                        kl_beta=config.training.kl_beta,
+                    )
+                    chunk_weight = policy_logps.numel() / len(candidates)
+                    (chunk_weight * chunk_loss).backward()
+                    loss_value += chunk_weight * float(chunk_loss.detach().cpu())
+                    policy_loss_value += chunk_weight * float(
+                        chunk_details["policy_loss"].detach().cpu()
+                    )
+                    kl_value += chunk_weight * float(chunk_details["kl"].detach().cpu())
+                    ratios.append(chunk_details["ratio"].detach())
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     trainable, config.training.max_grad_norm
                 )
                 optimizer.step()
-                ratio = details["ratio"].detach()
+                ratio = torch.cat(ratios)
                 record: dict[str, Any] = {
                     "optimizer_step": optimizer_step,
                     "optimization_epoch": optimization_epoch,
                     "sample_id": example.sample_id,
-                    "loss": float(loss.detach().cpu()),
-                    "policy_loss": float(details["policy_loss"].detach().cpu()),
-                    "kl": float(details["kl"].detach().cpu()),
+                    "loss": loss_value,
+                    "policy_loss": policy_loss_value,
+                    "kl": kl_value,
                     "mean_reward": float(np.mean(rewards)),
                     "reward_std": float(np.std(rewards)),
                     "reward_min": float(np.min(rewards)),

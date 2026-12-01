@@ -23,6 +23,7 @@ from experiments.audio_llm.evaluate import _mean_metrics
 from experiments.audio_llm.dpo import dpo_loss, load_config as load_dpo_config
 from experiments.audio_llm.grpo import (
     RewardConfig as AudioGRPORewardConfig,
+    _candidate_slices,
     grpo_loss,
     group_advantages,
     load_config as load_grpo_config,
@@ -187,6 +188,19 @@ def test_audio_llm_full_sft_config_has_held_out_validation() -> None:
     assert config.training.gradient_accumulation_steps == 8
     assert config.training.validation_interval == 50
     assert config.training.checkpoint_interval == 100
+
+
+def test_audio_llm_grpo_pilot_micro_batches_eight_candidates() -> None:
+    config = load_grpo_config("configs/audio_llm/qwen2_audio_grpo_pilot.yaml")
+
+    assert config.training.num_generations == 8
+    assert config.training.logprob_micro_batch_size == 2
+    assert _candidate_slices(8, 2) == [
+        slice(0, 2),
+        slice(2, 4),
+        slice(4, 6),
+        slice(6, 8),
+    ]
 
 
 def test_evaluation_summary_averages_nested_numeric_metrics() -> None:
