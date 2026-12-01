@@ -190,3 +190,16 @@ KL term, probability ratio, clipping fraction, and reward diversity:
 .venv/bin/python scripts/run_audio_llm_grpo.py \
   --config configs/audio_llm/qwen2_audio_grpo_smoke.yaml
 ```
+
+## Selected SFT baseline
+
+The 50-audio held-out comparison selects the step-200 adapter as the common
+starting point for matched DPO and GRPO experiments:
+
+```text
+outputs/audio_llm_sft_full/checkpoints/step-000200
+```
+
+The full selection analysis, acoustic-ablation matrix, and source-clustered
+bootstrap intervals are documented in
+[`reports/audio_llm_baseline_50/experiment_report.md`](../reports/audio_llm_baseline_50/experiment_report.md).
