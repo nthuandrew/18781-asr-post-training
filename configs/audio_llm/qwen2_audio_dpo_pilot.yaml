@@ -1,0 +1,35 @@
+model:
+  name: Qwen/Qwen2-Audio-7B-Instruct
+  dtype: bfloat16
+  load_in_4bit: true
+  freeze_audio_encoder: true
+
+dataset:
+  path: google/fleurs
+  subset: en_us
+  split: train
+  audio_column: audio
+  text_column: transcription
+  id_column: id
+  sampling_rate: 16000
+  examples: 256
+  selection: shuffle
+  task_types: [verbatim, display_format, structured_output]
+  instruction_split: train
+
+training:
+  sft_adapter_path: outputs/audio_llm_sft_full/checkpoints/step-000200
+  reference_model: sft_adapter
+  steps: 50
+  epochs: null
+  gradient_accumulation_steps: 2
+  learning_rate: 1.0e-6
+  beta: 0.1
+  max_grad_norm: 1.0
+  gradient_checkpointing: true
+  length_normalize: false
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/audio_llm_dpo_pilot

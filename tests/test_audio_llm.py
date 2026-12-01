@@ -267,7 +267,7 @@ def test_controlled_preferences_share_prompt_and_isolate_schema_failure() -> Non
 
     assert pair.example is example
     assert pair.chosen == example.response
-    assert pair.rejected == example.reference
+    assert pair.rejected.startswith("{'transcript':")
     assert pair.error_type == "schema_violation"
 
 
@@ -284,6 +284,34 @@ def test_audio_dpo_loss_is_differentiable_and_config_is_parseable() -> None:
     assert policy.grad is not None
     assert config.training.sft_adapter_path.endswith("audio_llm_sft_smoke/adapter")
     assert config.training.steps == 1
+
+
+def test_lenient_structured_reward_preserves_fidelity_but_not_compliance() -> None:
+    reward, components = reward_candidate(
+        task_type="structured_output",
+        reference="call twenty one",
+        target='{"transcript":"call 21.","entities":["21"]}',
+        prediction="{'transcript': 'call 21.', 'entities': ['21']}",
+        entities=("21",),
+        config=AudioGRPORewardConfig(),
+    )
+
+    assert reward > 0.0
+    assert components["fidelity_wer"] == 0.0
+    assert components["schema_valid"] == 0.0
+    assert components["instruction_compliance"] == 0.0
+    assert components["partial_schema"] == 0.25
+
+
+def test_audio_rl_pilot_configs_share_step200_sft_reference() -> None:
+    dpo = load_dpo_config("configs/audio_llm/qwen2_audio_dpo_pilot.yaml")
+    grpo = load_grpo_config("configs/audio_llm/qwen2_audio_grpo_pilot.yaml")
+
+    assert dpo.training.sft_adapter_path == grpo.training.sft_adapter_path
+    assert dpo.training.sft_adapter_path.endswith("step-000200")
+    assert dpo.training.reference_model == "sft_adapter"
+    assert grpo.training.reference_model == "sft_adapter"
+    assert dpo.dataset.examples == grpo.dataset.examples == 256
 
 
 def test_audio_grpo_reward_advantages_loss_and_config() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -16,7 +17,13 @@ from tqdm.auto import tqdm
 import yaml
 
 from data_prep.instruction_dataset import HFAudioInstructionDataset, InstructionDatasetConfig
-from evaluation.instruction_metrics import instruction_metrics
+from evaluation.instruction_metrics import (
+    entity_set_metrics,
+    instruction_metrics,
+    parse_structured_response,
+    word_error_components,
+)
+from evaluation.metrics import wer_score
 from experiments.audio_llm.sft import AudioLLMModelConfig
 from models.audio_llm import Qwen2AudioWrapper
 
@@ -24,6 +31,7 @@ from models.audio_llm import Qwen2AudioWrapper
 @dataclass
 class GRPOTrainingConfig:
     sft_adapter_path: str = "outputs/audio_llm_sft_smoke/adapter"
+    reference_model: str = "base"
     steps: int | None = 1
     epochs: int | None = None
     learning_rate: float = 1.0e-6
@@ -53,6 +61,7 @@ class RewardConfig:
     unsupported_entity_weight: float = 0.5
     max_wer: float = 1.0
     acoustic_gate_penalty: float = 2.0
+    partial_schema_weight: float = 0.25
 
 
 @dataclass
@@ -123,6 +132,47 @@ def reward_candidate(
         entities=entities,
     )
     fidelity_wer = float(metrics["target_wer"])
+    partial_schema = 0.0
+    if task_type == "structured_output":
+        strict_valid, _, _ = parse_structured_response(prediction)
+        lenient_value: Any | None = None
+        if strict_valid:
+            partial_schema = 1.0
+        else:
+            try:
+                lenient_value = ast.literal_eval(prediction)
+            except (ValueError, SyntaxError):
+                lenient_value = None
+            if (
+                isinstance(lenient_value, dict)
+                and set(lenient_value) == {"transcript", "entities"}
+                and isinstance(lenient_value["transcript"], str)
+                and isinstance(lenient_value["entities"], list)
+            ):
+                partial_schema = 1.0
+                target_valid, target_transcript, _ = parse_structured_response(target)
+                if target_valid:
+                    fidelity_wer = float(
+                        wer_score(target_transcript, lenient_value["transcript"])
+                    )
+                    metrics.update(
+                        {
+                            "wer": float(
+                                wer_score(reference, lenient_value["transcript"])
+                            ),
+                            "target_wer": fidelity_wer,
+                            **word_error_components(
+                                reference, lenient_value["transcript"]
+                            ),
+                            **entity_set_metrics(
+                                entities,
+                                tuple(
+                                    str(value)
+                                    for value in lenient_value["entities"]
+                                ),
+                            ),
+                        }
+                    )
     components = {
         # The target is a deterministic transformation of the acoustic reference.
         # This avoids penalizing requested changes such as "twenty one" -> "21".
@@ -136,6 +186,7 @@ def reward_candidate(
         "acoustic_gate_penalty": (
             -config.acoustic_gate_penalty if fidelity_wer > config.max_wer else 0.0
         ),
+        "partial_schema": config.partial_schema_weight * partial_schema,
         "fidelity_wer": fidelity_wer,
     }
     reward = sum(value for key, value in components.items() if key != "fidelity_wer")
@@ -181,6 +232,15 @@ def _load_trainable_adapter(wrapper: Qwen2AudioWrapper, config: AudioLLMGRPOConf
             use_gradient_checkpointing=config.training.gradient_checkpointing,
         )
     wrapper.model = PeftModel.from_pretrained(model, adapter_path, is_trainable=True)
+    if config.training.reference_model == "sft_adapter":
+        wrapper.model.load_adapter(
+            adapter_path,
+            adapter_name="reference",
+            is_trainable=False,
+        )
+        wrapper.model.set_adapter("default", inference_mode=False)
+    elif config.training.reference_model != "base":
+        raise ValueError("reference_model must be 'base' or 'sft_adapter'")
     if not hasattr(wrapper.model, "disable_adapter"):
         raise RuntimeError("PEFT model cannot disable its adapter for reference scoring")
     # PPO ratios compare current and recorded log-probabilities. Disable only
@@ -198,13 +258,22 @@ def _reference_logps(
     candidates: Sequence[str],
     *,
     length_normalize: bool,
+    reference_model: str,
 ) -> torch.Tensor:
     was_training = wrapper.model.training
     wrapper.model.eval()
-    with wrapper.model.disable_adapter(), torch.no_grad():
-        scores = wrapper.sequence_log_probs(
-            audio, instruction, candidates, length_normalize=length_normalize
-        )
+    if reference_model == "sft_adapter":
+        wrapper.model.set_adapter("reference", inference_mode=True)
+        with torch.no_grad():
+            scores = wrapper.sequence_log_probs(
+                audio, instruction, candidates, length_normalize=length_normalize
+            )
+        wrapper.model.set_adapter("default", inference_mode=False)
+    else:
+        with wrapper.model.disable_adapter(), torch.no_grad():
+            scores = wrapper.sequence_log_probs(
+                audio, instruction, candidates, length_normalize=length_normalize
+            )
     wrapper.model.train(was_training)
     return scores
 
@@ -300,6 +369,7 @@ def train(config: AudioLLMGRPOConfig) -> Path:
                 example.instruction,
                 candidates,
                 length_normalize=config.training.length_normalize,
+                reference_model=config.training.reference_model,
             )
             sample_record = {
                 "sample_attempt": sample_attempt,
@@ -392,7 +462,7 @@ def train(config: AudioLLMGRPOConfig) -> Path:
             )
     progress.close()
     adapter_dir = output_dir / "adapter"
-    wrapper.model.save_pretrained(adapter_dir)
+    wrapper.model.save_pretrained(adapter_dir, selected_adapters=["default"])
     wrapper.processor.save_pretrained(adapter_dir)
     return adapter_dir
 

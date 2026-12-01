@@ -25,6 +25,7 @@ from models.audio_llm import Qwen2AudioWrapper
 @dataclass
 class DPOTrainingConfig:
     sft_adapter_path: str = "outputs/audio_llm_sft_smoke/adapter"
+    reference_model: str = "base"
     steps: int | None = 1
     epochs: int | None = None
     gradient_accumulation_steps: int = 2
@@ -118,6 +119,15 @@ def _load_trainable_adapter(
         adapter_path,
         is_trainable=True,
     )
+    if config.training.reference_model == "sft_adapter":
+        wrapper.model.load_adapter(
+            adapter_path,
+            adapter_name="reference",
+            is_trainable=False,
+        )
+        wrapper.model.set_adapter("default", inference_mode=False)
+    elif config.training.reference_model != "base":
+        raise ValueError("reference_model must be 'base' or 'sft_adapter'")
     if not hasattr(wrapper.model, "disable_adapter"):
         raise RuntimeError("PEFT model cannot disable its adapter for reference scoring")
 
@@ -129,17 +139,26 @@ def _reference_logps(
     candidates: Sequence[str],
     *,
     length_normalize: bool,
+    reference_model: str,
 ) -> torch.Tensor:
-    """Score with the same frozen 7B base while the policy adapter is disabled."""
+    """Score with a frozen base or frozen copy of the initial SFT adapter."""
     was_training = wrapper.model.training
     wrapper.model.eval()
-    with wrapper.model.disable_adapter(), torch.no_grad():
-        scores = wrapper.sequence_log_probs(
-            audio,
-            instruction,
-            candidates,
-            length_normalize=length_normalize,
-        )
+    if reference_model == "sft_adapter":
+        wrapper.model.set_adapter("reference", inference_mode=True)
+        with torch.no_grad():
+            scores = wrapper.sequence_log_probs(
+                audio, instruction, candidates, length_normalize=length_normalize
+            )
+        wrapper.model.set_adapter("default", inference_mode=False)
+    else:
+        with wrapper.model.disable_adapter(), torch.no_grad():
+            scores = wrapper.sequence_log_probs(
+                audio,
+                instruction,
+                candidates,
+                length_normalize=length_normalize,
+            )
     wrapper.model.train(was_training)
     return scores
 
@@ -205,6 +224,7 @@ def train(config: AudioLLMDPOConfig) -> Path:
                     pair.example.instruction,
                     candidates,
                     length_normalize=config.training.length_normalize,
+                    reference_model=config.training.reference_model,
                 )
                 policy_logps = wrapper.sequence_log_probs(
                     pair.example.audio,
@@ -263,7 +283,7 @@ def train(config: AudioLLMDPOConfig) -> Path:
             progress.set_postfix(loss=f"{record['loss']:.4f}", logit=f"{record['preference_logit']:.4f}")
     progress.close()
     adapter_dir = output_dir / "adapter"
-    wrapper.model.save_pretrained(adapter_dir)
+    wrapper.model.save_pretrained(adapter_dir, selected_adapters=["default"])
     wrapper.processor.save_pretrained(adapter_dir)
     return adapter_dir
 

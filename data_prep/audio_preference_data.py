@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 
 from data_prep.instruction_dataset import AudioInstructionExample
@@ -41,7 +42,10 @@ def build_controlled_preference(example: AudioInstructionExample) -> AudioPrefer
     """
     chosen = example.response
     if example.task_type == "structured_output":
-        rejected = example.reference
+        # Preserve the transcript and entities while violating strict JSON with
+        # Python-dict quoting. This is a harder, format-isolating negative than
+        # dropping the schema and lexical content at the same time.
+        rejected = str(json.loads(chosen))
         error_type = "schema_violation"
     elif example.task_type == "display_format" and chosen != example.reference:
         rejected = example.reference
@@ -57,7 +61,7 @@ def build_controlled_preference(example: AudioInstructionExample) -> AudioPrefer
         else:
             error_type = "entity_substitution"
     else:
-        rejected = f"The speaker says: {chosen}"
+        rejected = f"{chosen} today"
         error_type = "unsupported_insertion"
     return AudioPreferencePair(
         example=example,
