@@ -14,14 +14,14 @@ import random
 import re
 import subprocess
 import time
-from dataclasses import asdict
 from pathlib import Path
 from statistics import mean, pstdev
 
 import torch
 
 from data_prep.text_preprocessing import inverse_normalize_number_words, transform_training_text
-from evaluation.metrics import compute_format_reward, format_compliance, wer_score
+from evaluation.metrics import format_compliance, wer_score
+from experiments.reward_ablation import reward_components
 from experiments.asr_common import (
     ASRDataset, JsonlLogger, OWSMModel, RewardConfig, evaluate, load_yaml,
     parse_common_config, set_seed, write_resolved_config,
@@ -50,6 +50,9 @@ def run(values, persist=lambda: None):
     started = time.monotonic()
     set_seed(common.runtime.seed)
     reward_cfg = RewardConfig(**values.get("reward", {}))
+    reward_variant = cfg.get("reward_variant", "A")
+    data_seed = cfg.get("data_seed", common.runtime.seed)
+    order_seed = cfg.get("order_seed", common.runtime.seed)
     run_wandb = None
     if values.get("tracking", {}).get("wandb", False):
         import wandb
@@ -110,7 +113,7 @@ def run(values, persist=lambda: None):
     if eval_set is not None:
         validate(None, "base", 0)
     set_seed(common.runtime.seed)
-    train_set = ASRDataset(common.dataset, train=True, seed=common.runtime.seed)
+    train_set = ASRDataset(common.dataset, train=True, seed=data_seed)
     if not len(train_set):
         raise ValueError("Empty training split")
     runner = OWSMModel(common.model, common.runtime, nbest=cfg["num_hypotheses"])
@@ -241,7 +244,7 @@ def run(values, persist=lambda: None):
 
         for epoch in range(cfg["epochs"]):
             indices = list(range(len(train_set)))
-            random.Random(common.runtime.seed + epoch).shuffle(indices)
+            random.Random(order_seed + epoch).shuffle(indices)
             for index in indices:
                 # This is a soft training limit; Modal adds a hard invocation timeout.
                 if time.monotonic() - training_started >= cfg["max_seconds"]:
@@ -252,7 +255,16 @@ def run(values, persist=lambda: None):
                 hypotheses = [] if mode == "sft" else runner.generate(sample["speech"])
                 sync()
                 generation_seconds = time.monotonic() - tick
-                rewards = [compute_format_reward(sample["raw_reference"], h, **asdict(reward_cfg)) for h in hypotheses]
+                components = [
+                    reward_components(sample["raw_reference"], hypothesis, reward_variant,
+                                      sample.get("display_reference"))
+                    for hypothesis in hypotheses
+                ]
+                rewards = [
+                    reward_cfg.format_weight * style
+                    - reward_cfg.wer_weight * max(0.0, error - reward_cfg.wer_tolerance)
+                    for error, style in components
+                ]
                 rl_weight, supervised_weight = loss_weights(
                     mode, rewards, threshold=threshold, sft_weight=weight,
                 )
@@ -269,6 +281,7 @@ def run(values, persist=lambda: None):
                     "unique_normalized_texts": len(set(" ".join(re.sub(r"[^a-z0-9]+", " ", h.lower()).split()) for h in hypotheses)),
                     "wer": [wer_score(sample["raw_reference"], h) for h in hypotheses],
                     "format": [format_compliance(h) for h in hypotheses],
+                    "reward_components": components,
                     "usable": usable, "rl_weight": rl_weight, "sft_weight": supervised_weight,
                     "route_reason": "supervised_baseline" if mode == "sft" else (
                         "informative" if usable else ("missing_candidates" if len(hypotheses) < 2 else "reward_tie")
@@ -292,6 +305,7 @@ def run(values, persist=lambda: None):
                 break
     summary = {
         "mode": mode, "processed": processed, "updates": updates,
+        "reward_variant": reward_variant, "data_seed": data_seed, "order_seed": order_seed,
         "usable_ratio": usable_count / processed if processed and mode != "sft" else None,
         "fallback_count": fallback_count, "training_seconds": time.monotonic() - training_started,
         "elapsed_seconds": time.monotonic() - started,
@@ -305,6 +319,14 @@ def run(values, persist=lambda: None):
     if eval_set is not None:
         summary["evaluation"] = validate(out / "checkpoint.pt", "final", updates)
         summary["baseline_evaluation"] = validation_history[0]
+        if "reward_variant" in cfg:
+            from experiments.reward_tie_analysis import read_rows, score_predictions
+
+            scores = score_predictions(read_rows(out / "final_predictions.jsonl"))
+            summary["evaluation_counts"] = {
+                key: {"mean": mean(data) if data else None, "examples": len(data)}
+                for key, data in scores.items()
+            }
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
         persist()
     if run_wandb:

@@ -178,3 +178,561 @@ def remaining():
     values = json.loads((ROOT / 'configs/reward_ties_pilot.json').read_text())
     call = remaining_controls.spawn(values, revision)
     print(json.dumps({'cloud_coordinator_call_id': call.object_id}), flush=True)
+
+
+COMPLETED_RUNS = {
+    "sft": "sft-13-20261130-061435-124c08",
+    "grpo": "grpo-13-20261130-063425-521ebe",
+    "mixed": "mixed-13-20261130-182202-dc6385",
+    "fallback": "fallback-13-20261130-183123-5a7734",
+}
+
+
+@app.function(image=image, gpu="A100-40GB", cpu=2, memory=32768,
+              volumes={"/artifacts": volume}, timeout=1800, retries=0)
+def evaluate_completed(values, output_name):
+    from experiments.asr_common import ASRDataset, evaluate, parse_common_config, set_seed
+    from experiments.reward_tie_analysis import compare, read_rows
+
+    root = Path("/artifacts")
+    output = root / "analyses" / output_name
+    runs = root / "runs"
+    values["runtime"]["output_dir"] = str(output)
+    common = parse_common_config(values)
+    checkpoints = {"base": None}
+    for mode, run_id in COMPLETED_RUNS.items():
+        checkpoint = runs / run_id / "checkpoint.pt"
+        if not checkpoint.is_file():
+            raise FileNotFoundError(checkpoint)
+        checkpoints[mode] = checkpoint
+    dataset = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
+    predictions = {}
+    for mode, checkpoint in checkpoints.items():
+        set_seed(common.runtime.seed)
+        evaluate(common, dataset, checkpoint, mode)
+        predictions[mode] = read_rows(output / f"{mode}_predictions.jsonl")
+        volume.commit()
+    result = {"run_ids": COMPLETED_RUNS, "dataset": values["dataset"],
+              "examples": len(dataset), **compare(predictions)}
+    (output / "expanded_evaluation.json").write_text(json.dumps(result, indent=2))
+    volume.commit()
+    print(json.dumps(result), flush=True)
+
+
+@app.function(image=image, cpu=2, memory=4096, volumes={"/artifacts": volume},
+              timeout=2100, retries=0)
+def followup_analysis(values, output_name):
+    import traceback
+
+    from experiments.reward_tie_analysis import audit
+
+    root = Path("/artifacts")
+    output = root / "analyses" / output_name
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        result = audit(root / "runs", COMPLETED_RUNS)
+        (output / "audit.json").write_text(json.dumps(result, indent=2))
+        volume.commit()
+        print(json.dumps({key: result[key] for key in (
+            "samples", "fallback_count", "routing", "sft_mixed_pairs",
+        )} | {"sft_mixed_changed": len(result["sft_mixed_changes"])}), flush=True)
+        evaluate_completed.remote(values, output_name)
+    except Exception:
+        (output / "failure.json").write_text(json.dumps({"traceback": traceback.format_exc()}, indent=2))
+        volume.commit()
+        raise
+
+
+@app.local_entrypoint()
+def analyze(eval_examples: int = 0):
+    """Audit completed runs and evaluate checkpoints on English FLEURS validation."""
+    if eval_examples < 0:
+        raise ValueError("eval_examples must be nonnegative")
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["dataset"]["eval_examples"] = eval_examples or None
+    output_name = f"reward-ties-{uuid.uuid4().hex[:10]}"
+    call = followup_analysis.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)
+
+
+@app.function(image=image, gpu="A100-40GB", cpu=2, memory=32768,
+              volumes={"/artifacts": volume}, timeout=1200, retries=0)
+def decode_candidate_coverage(values, output_name):
+    from statistics import mean
+
+    import torch
+
+    from evaluation.metrics import wer_score
+    from experiments.asr_common import ASRDataset, OWSMModel, parse_common_config, set_seed
+    from experiments.reward_tie_analysis import read_rows
+
+    common = parse_common_config(values)
+    root = Path("/artifacts")
+    run = root / "runs" / COMPLETED_RUNS["fallback"]
+    out = root / "analyses" / output_name
+    out.mkdir(parents=True)
+    recorded = read_rows(run / "samples.jsonl")
+    dataset = ASRDataset(common.dataset, train=True, seed=common.runtime.seed)
+    import random
+    order = list(range(len(dataset)))
+    random.Random(common.runtime.seed).shuffle(order)
+    samples = [dataset[index] for index in order]
+    if [(s["id"], s["reference"]) for s in samples] != [
+        (r["sample_id"], r["reference"]) for r in recorded
+    ]:
+        raise ValueError("Training log and replay audio selection did not match")
+
+    # One manually selected reference spelling per audited group.
+    entities = {
+        3: "galapagos", 8: "pittman", 9: "jon stewart", 14: "io",
+        16: "callejon del beso", 19: "amir khan", 23: "vanda miss joaquim",
+        24: "chambers", 26: "santo domingo", 27: "tracy ullman",
+        28: "evangelos kalousis", 32: "jack layton", 37: "war memorial stadium",
+        44: "lodin", 45: "herostratus", 51: "tonle sap", 54: "enceladus",
+        55: "louis jourdain", 56: "charles batchelor", 61: "bishkek",
+        63: "oahu", 64: "sahelanthropus",
+    }
+    import re
+    checkpoint = torch.load(run / "checkpoint.pt", map_location="cpu", weights_only=False)
+    results = {}
+    for width in (4, 8, 16):
+        set_seed(common.runtime.seed)
+        runner = OWSMModel(common.model, common.runtime, nbest=width)
+        runner.model.load_state_dict(checkpoint["state_dict"])
+        rows = []
+        for index, sample in enumerate(samples, 1):
+            start = time.perf_counter()
+            hypotheses = runner.generate(sample["speech"])
+            elapsed = time.perf_counter() - start
+            reference = sample["reference"]
+            errors = [wer_score(reference, h) for h in (hypotheses or [""])]
+            entity = entities.get(index)
+            ranks = [
+                rank for rank, hypothesis in enumerate(hypotheses, 1)
+                if entity and re.search(r"(?<!\w)" + re.escape(entity) + r"(?!\w)", hypothesis, re.I)
+            ]
+            rows.append({"row": index, "id": sample["id"], "reference": reference,
+                         "hypotheses": hypotheses, "entity": entity, "entity_ranks": ranks,
+                         "top1_wer": errors[0], "oracle_wer_at_4": min(errors[:4]),
+                         "oracle_wer": min(errors), "seconds": elapsed})
+        results[width] = {
+            "entity_total": len(entities),
+            "entity_top1": sum(1 in r["entity_ranks"] for r in rows),
+            "entity_oracle_at_4": sum(any(rank <= 4 for rank in r["entity_ranks"]) for r in rows),
+            "entity_oracle": sum(bool(r["entity_ranks"]) for r in rows),
+            "entity_hits": [r["row"] for r in rows if r["entity_ranks"]],
+            "top1_wer": mean(r["top1_wer"] for r in rows),
+            "oracle_wer_at_4": mean(r["oracle_wer_at_4"] for r in rows),
+            "oracle_wer": mean(r["oracle_wer"] for r in rows),
+            "mean_unique_candidates": mean(len(r["hypotheses"]) for r in rows),
+            "mean_seconds": mean(r["seconds"] for r in rows),
+        }
+        (out / f"beam_{width}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (out / "summary.json").write_text(json.dumps(results, indent=2))
+        volume.commit()
+        print(json.dumps({"beam": width, **results[width]}), flush=True)
+        del runner
+        torch.cuda.empty_cache()
+
+
+@app.local_entrypoint()
+def candidate_coverage():
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    output_name = f"candidate-coverage-{uuid.uuid4().hex[:10]}"
+    call = decode_candidate_coverage.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)
+
+
+@app.function(image=image, gpu="A100-40GB", cpu=2, memory=32768,
+              volumes={"/artifacts": volume}, timeout=1200, retries=0)
+def evaluate_model_scale(values, output_name):
+    from statistics import mean
+    import traceback
+
+    from experiments.asr_common import ASRDataset, evaluate, parse_common_config, set_seed
+    from experiments.reward_tie_analysis import paired_interval, paired_rows, read_rows, score_predictions
+
+    root = Path("/artifacts")
+    output = root / "analyses" / output_name
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        values["runtime"]["output_dir"] = str(output)
+        common = parse_common_config(values)
+        dataset = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
+        base_path = root / "analyses" / "reward-ties-014ef35102" / "base_predictions.jsonl"
+        base = read_rows(base_path)
+        if len(base) != len(dataset):
+            raise ValueError("Saved base did not cover the full validation split")
+        print(f"Evaluating {values['model']['tag']} on {len(dataset)} utterances", flush=True)
+        set_seed(common.runtime.seed)
+        evaluate(common, dataset, None, "small")
+        small = read_rows(output / "small_predictions.jsonl")
+        volume.commit()
+        for _ in paired_rows(base, small):
+            pass
+        scores = {"base_102m": score_predictions(base), "small_370m": score_predictions(small)}
+        result = {
+            "examples": len(small),
+            "model": values["model"]["tag"],
+            "base_predictions": str(base_path.relative_to(root)),
+            "dataset": values["dataset"],
+            "metrics": {
+                model: {key: {"mean": mean(scores) if scores else None, "examples": len(scores)}
+                        for key, scores in metrics.items()}
+                for model, metrics in scores.items()
+            },
+            "paired_small_minus_base": {
+                metric: paired_interval(scores["small_370m"][metric], base_scores)
+                for metric, base_scores in scores["base_102m"].items()
+            },
+        }
+        (output / "summary.json").write_text(json.dumps(result, indent=2))
+        volume.commit()
+        print(json.dumps(result), flush=True)
+    except Exception:
+        (output / "failure.json").write_text(json.dumps({"traceback": traceback.format_exc()}, indent=2))
+        volume.commit()
+        raise
+
+
+@app.local_entrypoint()
+def model_scale():
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["model"]["tag"] = "espnet/owsm_v4_small_370M"
+    values["dataset"]["eval_examples"] = None
+    output_name = f"model-scale-{uuid.uuid4().hex[:10]}"
+    call = evaluate_model_scale.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)
+
+
+@app.function(image=tracking_image, timeout=9200, retries=0)
+def reward_matrix_runs(values, conditions, revision):
+    import copy
+
+    print(json.dumps({"dependencies": check_dependencies.remote()}), flush=True)
+    print(json.dumps({"wandb": check_wandb.remote()}), flush=True)
+    failures = []
+    for variant, mode, order_seed in conditions:
+        config = copy.deepcopy(values)
+        config["training"].update(reward_variant=variant, mode=mode, order_seed=order_seed)
+        condition = {"reward": variant, "mode": mode, "order_seed": order_seed}
+        print(json.dumps({"starting": condition}), flush=True)
+        try:
+            result = pilot.remote(config, revision)
+            if result["processed"] != config["dataset"]["train_examples"] or not result.get("evaluation"):
+                raise RuntimeError(f"Incomplete result: {result}")
+            print(json.dumps({"condition": condition, "result": result}), flush=True)
+        except Exception as error:
+            failures.append({"condition": condition, "error": str(error)})
+            print(json.dumps(failures[-1]), flush=True)
+    if failures:
+        raise RuntimeError(f"{len(failures)} matrix conditions failed; see condition logs")
+
+
+@app.local_entrypoint()
+def reward_matrix():
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["dataset"].update(train_examples=256, eval_examples=None)
+    values["training"].update(data_seed=13, checkpoint_every=256,
+                              eval_interval_updates=0, max_seconds=780)
+    conditions = [
+        ("A", "grpo", 13),
+        ("D", "grpo", 13),
+        ("D", "fallback", 13),
+        ("B", "grpo", 13),
+        ("C", "grpo", 13),
+        ("D", "grpo", 29),
+        ("D", "fallback", 29),
+    ]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    # Modal snapshots the worktree, including the experiment under development.
+    # Record a fingerprint of the exact uploaded code alongside the base commit.
+    import hashlib
+    digest = hashlib.sha256()
+    source_files = [Path(__file__), ROOT / "configs/reward_ties_pilot.json"]
+    for folder in ("experiments", "evaluation", "data_prep"):
+        source_files.extend(sorted((ROOT / folder).rglob("*.py")))
+    for path in source_files:
+        digest.update(str(path.relative_to(ROOT)).encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    values["source_sha256"] = digest.hexdigest()
+    call = reward_matrix_runs.spawn(values, conditions, revision)
+    print(json.dumps({"call_id": call.object_id, "source_sha256": values["source_sha256"]}), flush=True)
+
+
+@app.function(image=image, gpu="A100-40GB", cpu=2, memory=32768,
+              volumes={"/artifacts": volume}, timeout=1800, retries=0)
+def train_sft_scale(values, output_name):
+    import math
+    import traceback
+    from statistics import mean
+
+    from experiments.asr_common import ASRDataset, evaluate, parse_common_config, set_seed, write_resolved_config
+    from experiments.reward_tie_analysis import paired_interval, paired_rows, read_rows, score_predictions
+    from experiments.sft import SFTConfig, SFTTrainingConfig, train
+
+    root = Path("/artifacts")
+    output = root / "analyses" / output_name
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        values["runtime"]["output_dir"] = str(output)
+        common = parse_common_config(values)
+        config = SFTConfig(common, SFTTrainingConfig(**values["training"]))
+        base_path = root / "analyses" / "model-scale-5e22e8c684" / "small_predictions.jsonl"
+        baseline = read_rows(base_path)
+        train_set = ASRDataset(common.dataset, train=True, seed=common.runtime.seed)
+        eval_set = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
+        if len(train_set) != 1024 or len(eval_set) != 394 or len(baseline) != len(eval_set):
+            raise ValueError("Expected 1,024 training and 394 paired validation utterances")
+        write_resolved_config(output, config.to_dict())
+        volume.commit()
+        raw_target = common.dataset.train_text_transform == "none"
+        display_target = common.dataset.train_text_transform == "display"
+        preprocessed_path = root / "analyses" / "sft-scale-178c32254e"
+        raw_path = root / "analyses" / "sft-scale-raw-bdb875f50b"
+        if display_target:
+            paired_training = read_rows(raw_path / "training_log.jsonl")
+        if raw_target:
+            paired_training = read_rows(preprocessed_path / "training_log.jsonl")
+            preprocessed_predictions = read_rows(preprocessed_path / "sft_predictions.jsonl")
+        set_seed(common.runtime.seed)
+        print(f"SFT starting on {len(train_set)} utterances", flush=True)
+        start = time.monotonic()
+        checkpoint = train(config, train_set)
+        training_seconds = time.monotonic() - start
+        steps = read_rows(output / "training_log.jsonl")
+        processed = sum(step["batch_size"] for step in steps)
+        if processed != len(train_set) or not all(
+            math.isfinite(step["loss"]) and math.isfinite(step["grad_norm"]) for step in steps
+        ):
+            raise RuntimeError("SFT training exposure or finite-loss verification failed")
+        if (raw_target or display_target) and [step["sample_ids"] for step in steps] != [
+            step["sample_ids"] for step in paired_training
+        ]:
+            raise RuntimeError("SFT training batches differ from the saved control")
+        volume.commit()
+        print(json.dumps({"processed": processed, "updates": len(steps),
+                          "training_seconds": training_seconds}), flush=True)
+        evaluate(common, eval_set, checkpoint, "sft")
+        predictions = read_rows(output / "sft_predictions.jsonl")
+        for _ in paired_rows(baseline, predictions):
+            pass
+        base_scores = score_predictions(baseline)
+        sft_scores = score_predictions(predictions)
+        result = {
+            "model": values["model"]["tag"],
+            "baseline": str(base_path.relative_to(root)),
+            "train_text_transform": common.dataset.train_text_transform,
+            "processed": processed,
+            "updates": len(steps),
+            "training_seconds": training_seconds,
+            "metrics": {
+                arm: {name: {"mean": mean(samples) if samples else None, "examples": len(samples)}
+                      for name, samples in scores.items()}
+                for arm, scores in (("frozen", base_scores), ("sft", sft_scores))
+            },
+            "paired_sft_minus_frozen": {
+                name: paired_interval(samples, base_scores[name])
+                for name, samples in sft_scores.items()
+            },
+        }
+        if raw_target:
+            for _ in paired_rows(preprocessed_predictions, predictions):
+                pass
+            preprocessed_scores = score_predictions(preprocessed_predictions)
+            result["metrics"]["preprocessed_sft"] = {
+                name: {"mean": mean(samples) if samples else None, "examples": len(samples)}
+                for name, samples in preprocessed_scores.items()
+            }
+            result["paired_raw_minus_preprocessed"] = {
+                name: paired_interval(samples, preprocessed_scores[name])
+                for name, samples in sft_scores.items()
+            }
+        if display_target:
+            from experiments.aligned_asr_evaluation import aligned_scores
+
+            references = [
+                (str(row.get(common.dataset.id_column, index)),
+                 row[common.dataset.text_column].strip(), row["raw_transcription"].strip())
+                for index, row in enumerate(eval_set.dataset)
+            ]
+            arms = {"frozen": baseline, "raw_sft": read_rows(raw_path / "sft_predictions.jsonl"),
+                    "display_sft": predictions}
+            aligned, observations = {}, {}
+            for arm, rows in arms.items():
+                aligned[arm], observations[arm] = aligned_scores(rows, references)
+            result["aligned_metrics"] = aligned
+            result["paired_display_deltas"] = {
+                control: {key: paired_interval(values, observations[control][key])
+                          for key, values in observations["display_sft"].items()}
+                for control in ("frozen", "raw_sft")
+            }
+        (output / "summary.json").write_text(json.dumps(result, indent=2))
+        volume.commit()
+        print(json.dumps(result), flush=True)
+    except Exception:
+        (output / "failure.json").write_text(json.dumps({"traceback": traceback.format_exc()}, indent=2))
+        volume.commit()
+        raise
+
+
+@app.local_entrypoint()
+def sft_scale(target: str = "preprocessed"):
+    transforms = {"raw": "none", "preprocessed": "format_sft_v1", "display": "display"}
+    if target not in transforms:
+        raise ValueError("target must be raw, preprocessed, or display")
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["model"]["tag"] = "espnet/owsm_v4_small_370M"
+    values["dataset"].update(train_examples=1024, eval_examples=None,
+                             train_text_transform=transforms[target])
+    values["training"] = {
+        "steps": None, "epochs": 1, "learning_rate": 1.0e-5,
+        "batch_size": 4, "max_grad_norm": 1.0,
+    }
+    output_name = f"sft-scale-{target}-{uuid.uuid4().hex[:10]}"
+    call = train_sft_scale.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)
+
+
+@app.function(image=image, cpu=2, memory=8192, timeout=900, retries=0,
+              volumes={"/artifacts": volume})
+def aligned_evaluation(values, output_name):
+    import traceback
+
+    from experiments.aligned_asr_evaluation import aligned_scores, compare_mbr
+    from experiments.asr_common import ASRDataset, parse_common_config
+    from experiments.reward_tie_analysis import paired_interval, read_rows
+
+    root = Path("/artifacts/analyses")
+    out = root / output_name
+    out.mkdir(parents=True, exist_ok=False)
+    try:
+        candidate_rows = read_rows(root / "candidate-coverage-48640a7810" / "beam_16.jsonl")
+        mbr = compare_mbr(candidate_rows)
+        (out / "mbr_training_diagnostic.json").write_text(json.dumps(mbr, indent=2))
+        volume.commit()
+        print(json.dumps({"mbr_training_diagnostic": {
+            key: value for key, value in mbr.items() if key != "changes"
+        }, "changed": len(mbr["changes"])}), flush=True)
+
+        common = parse_common_config(values)
+        dataset = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
+        references = [
+            (str(row.get(common.dataset.id_column, index)),
+             row[common.dataset.text_column].strip(), row["raw_transcription"].strip())
+            for index, row in enumerate(dataset.dataset)
+        ]
+        paths = {
+            "frozen": root / "model-scale-5e22e8c684" / "small_predictions.jsonl",
+            "raw_sft": root / "sft-scale-raw-bdb875f50b" / "sft_predictions.jsonl",
+            "preprocessed_sft": root / "sft-scale-178c32254e" / "sft_predictions.jsonl",
+        }
+        metrics, rows = {}, {}
+        for arm, path in paths.items():
+            metrics[arm], rows[arm] = aligned_scores(read_rows(path), references)
+        pairs = {}
+        for candidate, control in (("raw_sft", "frozen"), ("preprocessed_sft", "frozen"),
+                                   ("preprocessed_sft", "raw_sft")):
+            pairs[f"{candidate}_minus_{control}"] = {
+                key: paired_interval(series, rows[control][key])
+                for key, series in rows[candidate].items()
+            }
+        result = {"examples": len(references), "metrics": metrics, "paired_deltas": pairs}
+        (out / "aligned_metrics.json").write_text(json.dumps(result, indent=2))
+        volume.commit()
+        print(json.dumps({"aligned_evaluation": result}), flush=True)
+    except Exception:
+        (out / "failure.json").write_text(json.dumps({"traceback": traceback.format_exc()}, indent=2))
+        volume.commit()
+        raise
+
+
+@app.local_entrypoint()
+def aligned_analysis():
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["dataset"]["eval_examples"] = None
+    output_name = f"aligned-analysis-{uuid.uuid4().hex[:10]}"
+    call = aligned_evaluation.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)
+
+
+@app.function(image=image, gpu="A100-40GB", cpu=2, memory=32768, timeout=3600, retries=0,
+              volumes={"/artifacts": volume})
+def evaluate_heldout_mbr(values, output_name):
+    import traceback
+    from statistics import mean
+
+    from experiments.aligned_asr_evaluation import aligned_scores, compare_mbr, select_mbr
+    from experiments.asr_common import ASRDataset, OWSMModel, parse_common_config, set_seed
+    from experiments.reward_tie_analysis import paired_interval
+
+    out = Path("/artifacts/analyses") / output_name
+    out.mkdir(parents=True, exist_ok=False)
+    try:
+        config = parse_common_config(values)
+        dataset = ASRDataset(config.dataset, train=False, seed=config.runtime.seed)
+        if len(dataset) != 394:
+            raise ValueError("Expected all 394 FLEURS validation utterances")
+        results, observations = {}, {}
+        for width in (4, 16):
+            set_seed(config.runtime.seed)
+            runner = OWSMModel(config.model, config.runtime, nbest=width)
+            rows, refs = [], []
+            for index in range(len(dataset)):
+                sample = dataset[index]
+                start = time.perf_counter()
+                hypotheses = runner.generate(sample["speech"])
+                decode_seconds = time.perf_counter() - start
+                rows.append({"id": sample["id"], "reference": sample["reference"],
+                             "hypotheses": hypotheses, "decode_seconds": decode_seconds})
+                refs.append((sample["id"], sample["reference"], sample["display_reference"]))
+            summary = compare_mbr(rows)
+            summary.pop("changes")
+            summary["mean_decode_seconds"] = mean(row["decode_seconds"] for row in rows)
+            for method in ("top1", "mbr"):
+                for row in rows:
+                    candidates = row["hypotheses"] or [""]
+                    start = time.perf_counter()
+                    row["prediction"] = candidates[0] if method == "top1" else select_mbr(candidates)
+                    row[f"{method}_prediction"] = row["prediction"]
+                    row[f"{method}_selection_seconds"] = time.perf_counter() - start
+                key = f"beam{width}_{method}"
+                summary[method], observations[key] = aligned_scores(rows, refs)
+                summary[method]["mean_selection_seconds"] = mean(
+                    row[f"{method}_selection_seconds"] for row in rows
+                )
+            with (out / f"beam_{width}.jsonl").open("w") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row) + "\n")
+            results[width] = summary
+            volume.commit()
+            print(json.dumps({"beam": width, **summary}), flush=True)
+            del runner
+        result = {
+            "model": config.model.tag,
+            "split": config.dataset.eval_split,
+            "beams": results,
+            "paired_minus_beam4_top1": {
+                arm: {metric: paired_interval(series, observations["beam4_top1"][metric])
+                      for metric, series in scores.items()}
+                for arm, scores in observations.items() if arm != "beam4_top1"
+            },
+        }
+        (out / "summary.json").write_text(json.dumps(result, indent=2))
+        volume.commit()
+    except Exception:
+        (out / "failure.json").write_text(json.dumps({"traceback": traceback.format_exc()}, indent=2))
+        volume.commit()
+        raise
+
+
+@app.local_entrypoint()
+def heldout_mbr():
+    values = json.loads((ROOT / "configs/reward_ties_pilot.json").read_text())
+    values["model"]["tag"] = "espnet/owsm_v4_small_370M"
+    values["dataset"]["eval_examples"] = None
+    output_name = f"heldout-mbr-{uuid.uuid4().hex[:10]}"
+    call = evaluate_heldout_mbr.spawn(values, output_name)
+    print(json.dumps({"call_id": call.object_id, "volume_path": f"/analyses/{output_name}"}), flush=True)

@@ -194,14 +194,19 @@ class ASRDataset:
         raw_reference = str(row[self.config.text_column]).strip()
         reference = (
             transform_training_text(raw_reference, self.config.train_text_transform)
-            if self.train
+            if self.train and self.config.train_text_transform != "display"
             else raw_reference
         )
+        if self.train and self.config.train_text_transform == "display":
+            reference = str(row.get("raw_transcription") or "").strip()
+            if not reference:
+                raise ValueError(f"Missing display transcription at index {index}")
         return {
             "id": str(row.get(self.config.id_column, index)),
             "speech": np.asarray(speech, dtype=np.float32),
             "reference": reference,
             "raw_reference": raw_reference,
+            "display_reference": row.get("raw_transcription"),
         }
 
 
