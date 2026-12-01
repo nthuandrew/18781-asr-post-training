@@ -1,0 +1,48 @@
+model:
+  family: qwen2_5_omni
+  name: Qwen/Qwen2.5-Omni-3B
+  dtype: bfloat16
+  load_in_4bit: true
+  freeze_audio_encoder: true
+
+dataset:
+  format: spoken_qa_manifest
+  path: data/spoken_squad_full/manifest_train.jsonl
+  subset: null
+  split: train
+  sampling_rate: 16000
+  examples: 512
+  selection: shuffle
+  task_types: [spoken_qa]
+  instruction_split: train
+
+training:
+  sft_adapter_path: outputs/qwen25_omni_spoken_qa_sft_full/adapter
+  reference_model: sft_adapter
+  steps: null
+  epochs: 1
+  learning_rate: 2.0e-6
+  num_generations: 8
+  logprob_micro_batch_size: 2
+  max_sampling_attempts_per_step: 12
+  optimization_epochs: 2
+  clip_epsilon: 0.2
+  kl_beta: 0.02
+  max_grad_norm: 1.0
+  gradient_checkpointing: true
+  length_normalize: true
+
+generation:
+  max_new_tokens: 32
+  temperature: 1.0
+  top_p: 0.95
+
+reward:
+  qa_f1_weight: 1.5
+  qa_exact_match_weight: 0.5
+  qa_excess_length_weight: 0.1
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/qwen25_omni_spoken_qa_grpo_full

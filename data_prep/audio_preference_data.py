@@ -41,7 +41,12 @@ def build_controlled_preference(example: AudioInstructionExample) -> AudioPrefer
     content, making the preference source inspectable before online sampling.
     """
     chosen = example.response
-    if example.task_type == "structured_output":
+    if example.task_type == "spoken_qa":
+        rejected = str(example.metadata.get("hard_negative", "")).strip()
+        if not rejected:
+            rejected = "I cannot determine the answer from the audio."
+        error_type = "wrong_answer"
+    elif example.task_type == "structured_output":
         # Preserve the transcript and entities while violating strict JSON with
         # Python-dict quoting. This is a harder, format-isolating negative than
         # dropping the schema and lexical content at the same time.

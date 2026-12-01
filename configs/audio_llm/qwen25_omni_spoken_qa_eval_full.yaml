@@ -1,0 +1,29 @@
+model:
+  family: qwen2_5_omni
+  name: Qwen/Qwen2.5-Omni-3B
+  adapter_path: null
+  dtype: bfloat16
+  load_in_4bit: true
+
+dataset:
+  format: spoken_qa_manifest
+  path: data/spoken_squad_full/manifest_test.jsonl
+  subset: null
+  split: test
+  sampling_rate: 16000
+  examples: 128
+  selection: head
+  task_types: [spoken_qa]
+  instruction_split: eval
+
+evaluation:
+  conditions: [correct_audio, shuffled_audio, muted_audio, text_only]
+
+generation:
+  max_new_tokens: 32
+  do_sample: false
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/qwen25_omni_spoken_qa_base_eval_full

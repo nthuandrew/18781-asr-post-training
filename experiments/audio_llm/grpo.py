@@ -24,8 +24,9 @@ from evaluation.instruction_metrics import (
     word_error_components,
 )
 from evaluation.metrics import wer_score
+from evaluation.spoken_qa_metrics import spoken_qa_metrics
 from experiments.audio_llm.sft import AudioLLMModelConfig
-from models.audio_llm import Qwen2AudioWrapper
+from models.audio_llm import AudioLLMInterface, build_audio_llm_wrapper
 
 
 @dataclass
@@ -63,6 +64,9 @@ class RewardConfig:
     max_wer: float = 1.0
     acoustic_gate_penalty: float = 2.0
     partial_schema_weight: float = 0.25
+    qa_f1_weight: float = 1.5
+    qa_exact_match_weight: float = 0.5
+    qa_excess_length_weight: float = 0.1
 
 
 @dataclass
@@ -122,9 +126,23 @@ def reward_candidate(
     target: str,
     prediction: str,
     entities: Sequence[str],
+    answer_aliases: Sequence[str] = (),
     config: RewardConfig,
 ) -> tuple[float, dict[str, float]]:
     """Score fidelity first, then instruction, entities, and unsupported content."""
+    if task_type == "spoken_qa":
+        qa_metrics = spoken_qa_metrics(prediction, answer_aliases or (target,))
+        components = {
+            "answer_f1_reward": config.qa_f1_weight * qa_metrics["answer_f1"],
+            "exact_match_reward": (
+                config.qa_exact_match_weight * qa_metrics["answer_exact_match"]
+            ),
+            "excess_length_penalty": (
+                -config.qa_excess_length_weight
+                * min(qa_metrics["excess_answer_length"], 5.0)
+            ),
+        }
+        return float(sum(components.values())), {**components, **qa_metrics}
     metrics = instruction_metrics(
         task_type=task_type,
         reference=reference,
@@ -218,7 +236,7 @@ def grpo_loss(
     }
 
 
-def _load_trainable_adapter(wrapper: Qwen2AudioWrapper, config: AudioLLMGRPOConfig) -> None:
+def _load_trainable_adapter(wrapper: AudioLLMInterface, config: AudioLLMGRPOConfig) -> None:
     try:
         from peft import PeftModel, prepare_model_for_kbit_training
     except ImportError as error:  # pragma: no cover
@@ -253,7 +271,7 @@ def _load_trainable_adapter(wrapper: Qwen2AudioWrapper, config: AudioLLMGRPOConf
 
 
 def _reference_logps(
-    wrapper: Qwen2AudioWrapper,
+    wrapper: AudioLLMInterface,
     audio: Any,
     instruction: str,
     candidates: Sequence[str],
@@ -300,7 +318,7 @@ def _candidate_slices(candidate_count: int, micro_batch_size: int) -> list[slice
 
 
 def _sequence_logps_in_micro_batches(
-    wrapper: Qwen2AudioWrapper,
+    wrapper: AudioLLMInterface,
     audio: Any,
     instruction: str,
     candidates: Sequence[str],
@@ -346,7 +364,8 @@ def train(config: AudioLLMGRPOConfig) -> Path:
     np.random.seed(config.runtime.seed)
     torch.manual_seed(config.runtime.seed)
     dataset = HFAudioInstructionDataset(config.dataset, seed=config.runtime.seed)
-    wrapper = Qwen2AudioWrapper(
+    wrapper = build_audio_llm_wrapper(
+        config.model.family,
         config.model.name,
         device=config.runtime.device,
         dtype=config.model.dtype,
@@ -394,6 +413,7 @@ def train(config: AudioLLMGRPOConfig) -> Path:
                     target=example.response,
                     prediction=candidate,
                     entities=example.entities,
+                    answer_aliases=tuple(example.metadata.get("answers", ())),
                     config=config.reward,
                 )
                 for candidate in candidates

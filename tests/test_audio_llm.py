@@ -57,6 +57,20 @@ def test_mask_response_labels_rejects_changed_prompt_prefix() -> None:
         )
 
 
+def test_mask_response_labels_supports_left_padded_targets() -> None:
+    labels = mask_response_labels(
+        torch.tensor([[0, 10, 11, 12, 20, 21], [10, 11, 12, 30, 31, 32]]),
+        torch.tensor([[0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]]),
+        torch.tensor([[10, 11, 12], [10, 11, 12]]),
+        torch.ones(2, 3, dtype=torch.long),
+    )
+
+    assert labels.tolist() == [
+        [-100, -100, -100, -100, 20, 21],
+        [-100, -100, -100, 30, 31, 32],
+    ]
+
+
 def test_response_log_prob_ignores_prompt_and_supports_length_normalization() -> None:
     logits = torch.zeros(1, 5, 4, requires_grad=True)
     labels = torch.tensor([[-100, -100, 1, 2, 3]])

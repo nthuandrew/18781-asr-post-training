@@ -20,11 +20,12 @@ from data_prep.instruction_dataset import (
     HFAudioInstructionDataset,
     InstructionDatasetConfig,
 )
-from models.audio_llm import Qwen2AudioWrapper
+from models.audio_llm import AudioLLMInterface, build_audio_llm_wrapper
 
 
 @dataclass
 class AudioLLMModelConfig:
+    family: str = "qwen2_audio"
     name: str = "Qwen/Qwen2-Audio-7B-Instruct"
     dtype: str = "bfloat16"
     load_in_4bit: bool = True
@@ -119,7 +120,7 @@ def _total_optimizer_steps(config: TrainingConfig, dataset_size: int) -> int:
     return math.ceil(dataset_size * config.epochs / effective_batch)
 
 
-def _attach_lora(wrapper: Qwen2AudioWrapper, config: AudioLLMSFTConfig) -> None:
+def _attach_lora(wrapper: AudioLLMInterface, config: AudioLLMSFTConfig) -> None:
     try:
         from peft import (
             LoraConfig as PeftLoraConfig,
@@ -234,7 +235,8 @@ def train(config: AudioLLMSFTConfig) -> Path:
     ):
         raise ValueError("checkpoint_interval must be positive")
 
-    wrapper = Qwen2AudioWrapper(
+    wrapper = build_audio_llm_wrapper(
+        config.model.family,
         config.model.name,
         device=config.runtime.device,
         dtype=config.model.dtype,

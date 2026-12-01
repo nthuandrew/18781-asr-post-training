@@ -18,7 +18,8 @@ from data_prep.instruction_dataset import (
     InstructionDatasetConfig,
 )
 from evaluation.instruction_metrics import instruction_metrics
-from models.audio_llm import Qwen2AudioWrapper
+from evaluation.spoken_qa_metrics import spoken_qa_metrics
+from models.audio_llm import AudioLLMInterface, build_audio_llm_wrapper
 
 
 def _mean_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
@@ -36,7 +37,7 @@ def _mean_metrics(rows: Sequence[dict[str, Any]]) -> dict[str, float]:
     }
 
 
-def _load_adapter(wrapper: Qwen2AudioWrapper, adapter_path: str | None) -> None:
+def _load_adapter(wrapper: AudioLLMInterface, adapter_path: str | None) -> None:
     if not adapter_path:
         return
     try:
@@ -54,7 +55,8 @@ def evaluate(config: dict[str, Any]) -> dict[str, dict[str, float]]:
         seed=int(config["runtime"].get("seed", 13)),
     )
     model_config = config["model"]
-    wrapper = Qwen2AudioWrapper(
+    wrapper = build_audio_llm_wrapper(
+        model_config.get("family", "qwen2_audio"),
         model_config["name"],
         device=config["runtime"].get("device", "cuda"),
         dtype=model_config.get("dtype", "bfloat16"),
@@ -99,15 +101,29 @@ def evaluate(config: dict[str, Any]) -> dict[str, dict[str, float]]:
                     audio = np.zeros_like(audio)
                 elif condition == "shuffled_audio":
                     other_index = (index + task_count) % len(dataset)
+                    while (
+                        dataset[other_index].metadata.get("source_id")
+                        == example.metadata.get("source_id")
+                    ):
+                        other_index = (other_index + task_count) % len(dataset)
+                        if other_index == index:
+                            raise ValueError(
+                                "Shuffled-audio evaluation requires multiple source audios"
+                            )
                     audio = dataset[other_index].audio
                 prediction = wrapper.generate(audio, example.instruction, **generation)
-            metrics = instruction_metrics(
-                task_type=example.task_type,
-                reference=example.reference,
-                target=example.response,
-                prediction=prediction,
-                entities=example.entities,
-            )
+            if example.task_type == "spoken_qa":
+                metrics = spoken_qa_metrics(
+                    prediction, tuple(example.metadata.get("answers", (example.response,)))
+                )
+            else:
+                metrics = instruction_metrics(
+                    task_type=example.task_type,
+                    reference=example.reference,
+                    target=example.response,
+                    prediction=prediction,
+                    entities=example.entities,
+                )
             rows.append(
                 {
                     "sample_id": example.sample_id,

@@ -5,3 +5,4 @@
 transformers>=5.0.0
 peft>=0.13.0
 bitsandbytes>=0.43.0
+remotezip==0.12.3

@@ -69,17 +69,20 @@ def mask_response_labels(
 
     labels = full_input_ids.clone()
     for index in range(labels.shape[0]):
-        prompt_length = int(prompt_attention_mask[index].sum().item())
-        full_length = int(full_attention_mask[index].sum().item())
+        prompt_positions = prompt_attention_mask[index].nonzero().flatten()
+        full_positions = full_attention_mask[index].nonzero().flatten()
+        prompt_length = int(prompt_positions.numel())
+        full_length = int(full_positions.numel())
         if prompt_length >= full_length:
             raise ValueError("Assistant target must add at least one token")
         if not torch.equal(
-            full_input_ids[index, :prompt_length],
-            prompt_input_ids[index, :prompt_length],
+            full_input_ids[index, full_positions[:prompt_length]],
+            prompt_input_ids[index, prompt_positions],
         ):
             raise ValueError("Rendered assistant target does not preserve the prompt prefix")
-        labels[index, :prompt_length] = ignore_index
-        labels[index, full_length:] = ignore_index
+        labels[index].fill_(ignore_index)
+        response_positions = full_positions[prompt_length:]
+        labels[index, response_positions] = full_input_ids[index, response_positions]
     return labels
 
 

@@ -19,7 +19,7 @@ import yaml
 from data_prep.audio_preference_data import build_controlled_preference
 from data_prep.instruction_dataset import HFAudioInstructionDataset, InstructionDatasetConfig
 from experiments.audio_llm.sft import AudioLLMModelConfig
-from models.audio_llm import Qwen2AudioWrapper
+from models.audio_llm import AudioLLMInterface, build_audio_llm_wrapper
 
 
 @dataclass
@@ -99,7 +99,7 @@ def _total_steps(config: DPOTrainingConfig, dataset_size: int) -> int:
 
 
 def _load_trainable_adapter(
-    wrapper: Qwen2AudioWrapper, config: AudioLLMDPOConfig
+    wrapper: AudioLLMInterface, config: AudioLLMDPOConfig
 ) -> None:
     try:
         from peft import PeftModel, prepare_model_for_kbit_training
@@ -133,7 +133,7 @@ def _load_trainable_adapter(
 
 
 def _reference_logps(
-    wrapper: Qwen2AudioWrapper,
+    wrapper: AudioLLMInterface,
     audio: Any,
     instruction: str,
     candidates: Sequence[str],
@@ -172,7 +172,8 @@ def train(config: AudioLLMDPOConfig) -> Path:
     dataset = HFAudioInstructionDataset(config.dataset, seed=config.runtime.seed)
     if len(dataset) == 0:
         raise ValueError("Instruction dataset is empty")
-    wrapper = Qwen2AudioWrapper(
+    wrapper = build_audio_llm_wrapper(
+        config.model.family,
         config.model.name,
         device=config.runtime.device,
         dtype=config.model.dtype,

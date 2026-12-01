@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import hashlib
 import io
 import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -22,6 +23,7 @@ SUPPORTED_TASKS = {
     "display_format",
     "entity_preservation",
     "structured_output",
+    "spoken_qa",
 }
 
 TRAIN_INSTRUCTIONS: dict[str, tuple[str, ...]] = {
@@ -95,6 +97,7 @@ class AudioInstructionExample:
 
 @dataclass(frozen=True)
 class InstructionDatasetConfig:
+    format: str = "hf_transcription"
     path: str = "google/fleurs"
     subset: str | None = "en_us"
     split: str = "train"
@@ -207,6 +210,31 @@ class HFAudioInstructionDataset:
         unknown = set(config.task_types) - SUPPORTED_TASKS
         if unknown:
             raise ValueError(f"Unsupported task types: {sorted(unknown)}")
+        if config.format == "spoken_qa_manifest":
+            if config.task_types != ("spoken_qa",):
+                raise ValueError(
+                    "spoken_qa_manifest requires task_types: [spoken_qa]"
+                )
+            manifest_path = Path(config.path)
+            rows = [
+                json.loads(line)
+                for line in manifest_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if config.selection == "shuffle":
+                random = np.random.default_rng(seed)
+                random.shuffle(rows)
+            elif config.selection != "head":
+                raise ValueError("selection must be 'head' or 'shuffle'")
+            if config.examples is not None:
+                rows = rows[: config.examples]
+            self.dataset = rows
+            self.manifest_path = manifest_path
+            self.config = config
+            self.seed = seed
+            return
+        if config.format != "hf_transcription":
+            raise ValueError(f"Unsupported dataset format: {config.format!r}")
         load_args = [config.path]
         if config.subset:
             load_args.append(config.subset)
@@ -222,6 +250,8 @@ class HFAudioInstructionDataset:
         self.seed = seed
 
     def __len__(self) -> int:
+        if self.config.format == "spoken_qa_manifest":
+            return len(self.dataset)
         return len(self.dataset) * len(self.config.task_types)
 
     @staticmethod
@@ -239,6 +269,53 @@ class HFAudioInstructionDataset:
         return np.asarray(samples, dtype=np.float32)
 
     def __getitem__(self, index: int) -> AudioInstructionExample:
+        if self.config.format == "spoken_qa_manifest":
+            row = self.dataset[int(index)]
+            audio_path = Path(row["audio_path"])
+            if not audio_path.is_absolute():
+                audio_path = self.manifest_path.parent / audio_path
+            answers = tuple(dict.fromkeys(str(value).strip() for value in row["answers"]))
+            if not answers or not answers[0]:
+                raise ValueError(f"Spoken QA row {row.get('id')} has no answer")
+            templates = {
+                "train": (
+                    "Listen to the spoken passage and answer the question with a short answer.\nQuestion: {question}",
+                    "Answer the question using only information from the audio. Be concise.\nQuestion: {question}",
+                ),
+                "eval": (
+                    "Based on the spoken passage, give a brief answer to this question.\nQuestion: {question}",
+                ),
+            }
+            try:
+                choices = templates[self.config.instruction_split]
+            except KeyError as error:
+                raise ValueError(
+                    f"Unsupported spoken QA instruction split: {self.config.instruction_split!r}"
+                ) from error
+            digest = hashlib.sha256(
+                f"{self.seed}:{self.config.instruction_split}:{row['id']}".encode("utf-8")
+            ).digest()
+            template_index = int.from_bytes(digest[:8], "big") % len(choices)
+            return AudioInstructionExample(
+                sample_id=str(row["id"]),
+                audio=self._decode_audio(
+                    {"path": str(audio_path), "bytes": None}, self.config.sampling_rate
+                ),
+                instruction=choices[template_index].format(question=row["question"]),
+                response=answers[0],
+                reference=answers[0],
+                task_type="spoken_qa",
+                metadata={
+                    "source_id": row["source_id"],
+                    "audio_path": str(audio_path),
+                    "question": row["question"],
+                    "answers": list(answers),
+                    "hard_negative": row.get("hard_negative", ""),
+                    "duration_seconds": row.get("duration_seconds"),
+                    "instruction_split": self.config.instruction_split,
+                    "instruction_template_index": template_index,
+                },
+            )
         task_count = len(self.config.task_types)
         source_index, task_index = divmod(int(index), task_count)
         row = self.dataset[source_index]
