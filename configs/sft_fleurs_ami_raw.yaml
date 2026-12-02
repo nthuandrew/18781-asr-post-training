@@ -1,0 +1,34 @@
+model:
+  tag: espnet/owsm_v4_base_102M
+  lang_sym: <eng>
+  task_sym: <asr>
+
+dataset:
+  # Pre-built mix: FLEURS en_us + AMI IHM, matched on word count.
+  # AMI targets went through lowercase -> strip_fillers -> format_sft_v1,
+  # FLEURS targets through format_sft_v1, so the transform is already baked in.
+  # FLEURS text comes from raw_transcription (human punctuation and casing).
+  path: /opt/dlami/nvme/sft_fleurs_ami_raw
+  subset: null
+  train_split: train
+  eval_split: test          # FLEURS en_us test, unpunctuated references, same 647 utterances
+  audio_column: audio
+  text_column: text
+  id_column: id
+  sampling_rate: 16000
+  train_examples: null
+  eval_examples: null
+  selection: shuffle
+  train_text_transform: none
+
+training:
+  steps: null
+  epochs: 5
+  learning_rate: 1.0e-5
+  max_grad_norm: 1.0
+  batch_size: 16
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/sft_fleurs_ami_raw_v1

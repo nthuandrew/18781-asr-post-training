@@ -1,0 +1,33 @@
+model:
+  tag: espnet/owsm_v4_base_102M
+  lang_sym: <eng>
+  task_sym: <asr>
+
+dataset:
+  # FLEURS en_us rebuilt in the original row order. Train text is
+  # format_sft_v1(raw_transcription), which keeps human punctuation and casing;
+  # the test split keeps the unpunctuated transcription references.
+  path: /opt/dlami/nvme/fleurs_raw
+  subset: null
+  train_split: train
+  eval_split: test
+  audio_column: audio
+  text_column: text
+  id_column: id
+  sampling_rate: 16000
+  train_examples: null
+  eval_examples: null
+  selection: shuffle
+  train_text_transform: none
+
+training:
+  steps: null
+  epochs: 5
+  learning_rate: 1.0e-5
+  max_grad_norm: 1.0
+  batch_size: 16
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/sft_preprocessed_raw_v1

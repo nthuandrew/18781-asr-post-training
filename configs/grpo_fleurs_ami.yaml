@@ -1,0 +1,51 @@
+model:
+  tag: espnet/owsm_v4_base_102M
+  lang_sym: <eng>
+  task_sym: <asr>
+
+dataset:
+  # Pre-built mix: FLEURS en_us + AMI IHM train, matched on word count (same
+  # recipe as configs/sft_fleurs_ami.yaml). The `text` column is the style
+  # reference: AMI lowercased -> strip_fillers -> format_sft_v1, FLEURS ->
+  # format_sft_v1, so the transform is already baked in.
+  # FLEURS text is taken from raw_transcription, so it keeps the human
+  # punctuation and casing; AMI has no punctuation beyond the final period.
+  path: /opt/dlami/nvme/sft_fleurs_ami_raw
+  subset: null
+  train_split: train
+  eval_split: test          # FLEURS en_us test, raw references, same 647 utterances
+  audio_column: audio
+  text_column: text
+  id_column: id
+  sampling_rate: 16000
+  train_examples: null
+  eval_examples: null
+  selection: shuffle
+  train_text_transform: none
+
+training:
+  steps: null
+  epochs: 5
+  learning_rate: 5.0e-6
+  num_hypotheses: 16
+  clip_epsilon: 0.2
+  kl_beta: 0.01
+  max_grad_norm: 2.0
+  batch_size: 8
+  log_candidates: false
+  optimization_epochs: 4
+  # Keep every epoch: grpo_full_v4 collapsed from epoch 2 on and left no
+  # usable checkpoint. The short evaluation is a collapse monitor on the first
+  # 200 shuffled FLEURS test utterances, not a model-selection set.
+  checkpoint_every_epoch: true
+  epoch_eval_examples: 200
+
+reward:
+  format_weight: 1.0
+  wer_weight: 1.5
+  wer_tolerance: 0.0
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/grpo_fleurs_ami_v1
