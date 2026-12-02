@@ -20,7 +20,11 @@ from evaluation.instruction_metrics import (
     word_error_components,
 )
 from experiments.audio_llm.evaluate import _mean_metrics
-from experiments.audio_llm.dpo import dpo_loss, load_config as load_dpo_config
+from experiments.audio_llm.dpo import (
+    dpo_logp_gradients,
+    dpo_loss,
+    load_config as load_dpo_config,
+)
 from experiments.audio_llm.grpo import (
     RewardConfig as AudioGRPORewardConfig,
     _candidate_slices,
@@ -89,6 +93,18 @@ def test_response_log_prob_ignores_prompt_and_supports_length_normalization() ->
     assert total.requires_grad is True
     assert torch.allclose(mean, total / 3)
     total.sum().backward()
+
+
+def test_streamed_dpo_logp_gradients_match_autograd() -> None:
+    policy_logps = torch.tensor([-12.0, -15.0], requires_grad=True)
+    reference_logps = torch.tensor([-11.0, -14.5])
+    beta = 0.2
+    loss, preference_logit = dpo_loss(policy_logps, reference_logps, beta)
+
+    expected = torch.autograd.grad(loss, policy_logps)[0]
+    actual = dpo_logp_gradients(preference_logit.detach(), beta)
+
+    assert torch.allclose(actual, expected)
 
 
 def test_instruction_example_validates_task_and_serializes_entities() -> None:
@@ -215,6 +231,29 @@ def test_audio_llm_grpo_pilot_micro_batches_eight_candidates() -> None:
         slice(4, 6),
         slice(6, 8),
     ]
+
+
+def test_spoken_ifeval_full_grpo_batches_sampling_and_bounds_updates() -> None:
+    config = load_grpo_config(
+        "configs/audio_llm/qwen25_omni_spoken_ifeval_grpo_full.yaml"
+    )
+
+    assert config.training.steps == 256
+    assert config.training.epochs is None
+    assert config.training.num_generations == 8
+    assert config.training.generation_batch_size == 4
+
+
+def test_spoken_ifeval_deadline_grpo_uses_aggressive_safe_batches() -> None:
+    config = load_grpo_config(
+        "configs/audio_llm/qwen25_omni_spoken_ifeval_grpo_deadline.yaml"
+    )
+
+    assert config.training.steps == 64
+    assert config.training.num_generations == 8
+    assert config.training.generation_batch_size == 8
+    assert config.training.logprob_micro_batch_size == 2
+    assert config.training.optimization_epochs == 1
 
 
 def test_evaluation_summary_averages_nested_numeric_metrics() -> None:

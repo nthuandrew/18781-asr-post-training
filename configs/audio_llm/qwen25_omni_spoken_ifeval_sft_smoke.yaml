@@ -1,0 +1,42 @@
+model:
+  family: qwen2_5_omni
+  name: Qwen/Qwen2.5-Omni-3B
+  dtype: bfloat16
+  load_in_4bit: true
+  freeze_audio_encoder: true
+
+dataset:
+  format: spoken_ifeval_manifest
+  path: data/spoken_ifeval/manifest_train.jsonl
+  subset: null
+  split: train
+  sampling_rate: 16000
+  examples: 32
+  selection: shuffle
+  task_types: [spoken_ifeval]
+  instruction_split: train
+
+validation_dataset: null
+
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  target: language_model
+
+training:
+  steps: 4
+  epochs: null
+  micro_batch_size: 1
+  gradient_accumulation_steps: 2
+  learning_rate: 1.0e-4
+  max_grad_norm: 1.0
+  gradient_checkpointing: true
+  validation_interval: null
+  validation_batches: 2
+  checkpoint_interval: null
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/qwen25_omni_spoken_ifeval_sft_smoke

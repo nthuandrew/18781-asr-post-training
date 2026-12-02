@@ -86,6 +86,14 @@ def dpo_loss(
     return -F.logsigmoid(preference_logit), preference_logit
 
 
+def dpo_logp_gradients(preference_logit: torch.Tensor, beta: float) -> torch.Tensor:
+    """Return d(loss)/d([chosen_logp, rejected_logp]) for one DPO pair."""
+    if preference_logit.numel() != 1:
+        raise ValueError("preference_logit must contain exactly one value")
+    chosen_gradient = float(beta) * (torch.sigmoid(preference_logit) - 1.0)
+    return torch.stack((chosen_gradient, -chosen_gradient)).reshape(2)
+
+
 def _total_steps(config: DPOTrainingConfig, dataset_size: int) -> int:
     if config.steps is not None and config.epochs is not None:
         raise ValueError("Set only training.steps or training.epochs")
@@ -130,6 +138,12 @@ def _load_trainable_adapter(
         raise ValueError("reference_model must be 'base' or 'sft_adapter'")
     if not hasattr(wrapper.model, "disable_adapter"):
         raise RuntimeError("PEFT model cannot disable its adapter for reference scoring")
+    # Candidate log-probabilities are first measured without gradients, then
+    # recomputed one at a time for backward. Disable LoRA dropout so both passes
+    # represent the same policy and the streamed gradient is exact.
+    for module in wrapper.model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.p = 0.0
 
 
 def _reference_logps(
@@ -147,18 +161,58 @@ def _reference_logps(
     if reference_model == "sft_adapter":
         wrapper.model.set_adapter("reference", inference_mode=True)
         with torch.no_grad():
-            scores = wrapper.sequence_log_probs(
-                audio, instruction, candidates, length_normalize=length_normalize
+            scores = torch.cat(
+                [
+                    wrapper.sequence_log_probs(
+                        audio,
+                        instruction,
+                        [candidate],
+                        length_normalize=length_normalize,
+                    )
+                    for candidate in candidates
+                ]
             )
         wrapper.model.set_adapter("default", inference_mode=False)
     else:
         with wrapper.model.disable_adapter(), torch.no_grad():
-            scores = wrapper.sequence_log_probs(
-                audio,
-                instruction,
-                candidates,
-                length_normalize=length_normalize,
+            scores = torch.cat(
+                [
+                    wrapper.sequence_log_probs(
+                        audio,
+                        instruction,
+                        [candidate],
+                        length_normalize=length_normalize,
+                    )
+                    for candidate in candidates
+                ]
             )
+    wrapper.model.train(was_training)
+    return scores
+
+
+def _policy_logps_no_grad(
+    wrapper: AudioLLMInterface,
+    audio: Any,
+    instruction: str,
+    candidates: Sequence[str],
+    *,
+    length_normalize: bool,
+) -> torch.Tensor:
+    """Measure candidates independently without retaining either compute graph."""
+    was_training = wrapper.model.training
+    wrapper.model.eval()
+    with torch.no_grad():
+        scores = torch.cat(
+            [
+                wrapper.sequence_log_probs(
+                    audio,
+                    instruction,
+                    [candidate],
+                    length_normalize=length_normalize,
+                )
+                for candidate in candidates
+            ]
+        )
     wrapper.model.train(was_training)
     return scores
 
@@ -227,7 +281,8 @@ def train(config: AudioLLMDPOConfig) -> Path:
                     length_normalize=config.training.length_normalize,
                     reference_model=config.training.reference_model,
                 )
-                policy_logps = wrapper.sequence_log_probs(
+                policy_logps = _policy_logps_no_grad(
+                    wrapper,
                     pair.example.audio,
                     pair.example.instruction,
                     candidates,
@@ -236,7 +291,20 @@ def train(config: AudioLLMDPOConfig) -> Path:
                 loss, preference_logit = dpo_loss(
                     policy_logps, reference_logps, config.training.beta
                 )
-                (loss / config.training.gradient_accumulation_steps).backward()
+                logp_gradients = dpo_logp_gradients(
+                    preference_logit, config.training.beta
+                ) / config.training.gradient_accumulation_steps
+                # Recompute and backpropagate one candidate at a time. This is
+                # algebraically the same DPO gradient, but bounds activation
+                # memory to one long response instead of a chosen/rejected batch.
+                for candidate, logp_gradient in zip(candidates, logp_gradients):
+                    candidate_logp = wrapper.sequence_log_probs(
+                        pair.example.audio,
+                        pair.example.instruction,
+                        [candidate],
+                        length_normalize=config.training.length_normalize,
+                    )[0]
+                    (logp_gradient * candidate_logp).backward()
                 sample_losses.append(float(loss.detach().cpu()))
                 logits.append(float(preference_logit.detach().cpu()))
                 policy_margins.append(float((policy_logps[0] - policy_logps[1]).detach().cpu()))

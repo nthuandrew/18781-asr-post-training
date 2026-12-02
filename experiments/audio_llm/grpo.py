@@ -23,6 +23,7 @@ from evaluation.instruction_metrics import (
     parse_structured_response,
     word_error_components,
 )
+from evaluation.ifeval_metrics import ifeval_metrics
 from evaluation.metrics import wer_score
 from evaluation.spoken_qa_metrics import spoken_qa_metrics
 from experiments.audio_llm.sft import AudioLLMModelConfig
@@ -37,6 +38,7 @@ class GRPOTrainingConfig:
     epochs: int | None = None
     learning_rate: float = 1.0e-6
     num_generations: int = 4
+    generation_batch_size: int = 1
     logprob_micro_batch_size: int = 2
     max_sampling_attempts_per_step: int = 8
     optimization_epochs: int = 1
@@ -67,6 +69,8 @@ class RewardConfig:
     qa_f1_weight: float = 1.5
     qa_exact_match_weight: float = 0.5
     qa_excess_length_weight: float = 0.1
+    ifeval_instruction_weight: float = 1.0
+    ifeval_all_pass_bonus: float = 1.0
 
 
 @dataclass
@@ -128,6 +132,7 @@ def reward_candidate(
     entities: Sequence[str],
     answer_aliases: Sequence[str] = (),
     config: RewardConfig,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Score fidelity first, then instruction, entities, and unsupported content."""
     if task_type == "spoken_qa":
@@ -143,6 +148,24 @@ def reward_candidate(
             ),
         }
         return float(sum(components.values())), {**components, **qa_metrics}
+    if task_type == "spoken_ifeval":
+        metadata = metadata or {}
+        metrics = ifeval_metrics(
+            prediction,
+            prompt=str(metadata.get("prompt", reference)),
+            instruction_id_list=metadata.get("instruction_id_list", ()),
+            kwargs=metadata.get("kwargs", ()),
+        )
+        components = {
+            "instruction_reward": (
+                config.ifeval_instruction_weight
+                * metrics["instruction_strict_accuracy"]
+            ),
+            "all_pass_bonus": (
+                config.ifeval_all_pass_bonus * metrics["prompt_strict_accuracy"]
+            ),
+        }
+        return float(sum(components.values())), {**components, **metrics}
     metrics = instruction_metrics(
         task_type=task_type,
         reference=reference,
@@ -354,6 +377,8 @@ def _total_steps(config: GRPOTrainingConfig, dataset_size: int) -> int:
 def train(config: AudioLLMGRPOConfig) -> Path:
     if config.training.num_generations < 2:
         raise ValueError("num_generations must be at least two")
+    if config.training.generation_batch_size <= 0:
+        raise ValueError("generation_batch_size must be positive")
     if config.training.logprob_micro_batch_size <= 0:
         raise ValueError("logprob_micro_batch_size must be positive")
     if config.training.optimization_epochs <= 0:
@@ -395,17 +420,24 @@ def train(config: AudioLLMGRPOConfig) -> Path:
         while optimizer_step < total_steps and sample_attempt < max_attempts:
             example = dataset[order[sample_attempt % len(order)]]
             wrapper.model.eval()
-            candidates = [
-                wrapper.generate(
-                    example.audio,
-                    example.instruction,
-                    max_new_tokens=config.generation.max_new_tokens,
-                    do_sample=True,
-                    temperature=config.generation.temperature,
-                    top_p=config.generation.top_p,
+            torch.manual_seed(config.runtime.seed + sample_attempt)
+            candidates: list[str] = []
+            while len(candidates) < config.training.num_generations:
+                batch_size = min(
+                    config.training.generation_batch_size,
+                    config.training.num_generations - len(candidates),
                 )
-                for _ in range(config.training.num_generations)
-            ]
+                candidates.extend(
+                    wrapper.generate_candidates(
+                        example.audio,
+                        example.instruction,
+                        batch_size,
+                        max_new_tokens=config.generation.max_new_tokens,
+                        do_sample=True,
+                        temperature=config.generation.temperature,
+                        top_p=config.generation.top_p,
+                    )
+                )
             scored = [
                 reward_candidate(
                     task_type=example.task_type,
@@ -415,11 +447,38 @@ def train(config: AudioLLMGRPOConfig) -> Path:
                     entities=example.entities,
                     answer_aliases=tuple(example.metadata.get("answers", ())),
                     config=config.reward,
+                    metadata=example.metadata,
                 )
                 for candidate in candidates
             ]
             rewards = [value[0] for value in scored]
             advantages = group_advantages(rewards).to(wrapper.device)
+            sample_record = {
+                "sample_attempt": sample_attempt,
+                "sample_id": example.sample_id,
+                "task_type": example.task_type,
+                "instruction": example.instruction,
+                "reference": example.reference,
+                "target": example.response,
+                "candidates": candidates,
+                "rewards": rewards,
+                "reward_components": [value[1] for value in scored],
+                "advantages": [float(value) for value in advantages.cpu()],
+                "old_policy_logps": [],
+                "reference_logps": [],
+                "unique_candidates": len(set(candidates)),
+                "unique_rewards": len({round(value, 8) for value in rewards}),
+                "accepted": bool(torch.count_nonzero(advantages).item()),
+            }
+            if not sample_record["accepted"]:
+                sample_file.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
+                sample_file.flush()
+                progress.set_postfix(status="skipped: no reward variance")
+                sample_attempt += 1
+                continue
+
+            # The verifier is cheap, while policy/reference scoring is not.
+            # Score log-probabilities only for groups that can update policy.
             wrapper.model.eval()
             with torch.no_grad():
                 old_logps = _sequence_logps_in_micro_batches(
@@ -439,29 +498,14 @@ def train(config: AudioLLMGRPOConfig) -> Path:
                 reference_model=config.training.reference_model,
                 micro_batch_size=config.training.logprob_micro_batch_size,
             )
-            sample_record = {
-                "sample_attempt": sample_attempt,
-                "sample_id": example.sample_id,
-                "task_type": example.task_type,
-                "instruction": example.instruction,
-                "reference": example.reference,
-                "target": example.response,
-                "candidates": candidates,
-                "rewards": rewards,
-                "reward_components": [value[1] for value in scored],
-                "advantages": [float(value) for value in advantages.cpu()],
-                "old_policy_logps": [float(value) for value in old_logps.cpu()],
-                "reference_logps": [float(value) for value in reference_logps.cpu()],
-                "unique_candidates": len(set(candidates)),
-                "unique_rewards": len({round(value, 8) for value in rewards}),
-                "accepted": bool(torch.count_nonzero(advantages).item()),
-            }
+            sample_record["old_policy_logps"] = [
+                float(value) for value in old_logps.cpu()
+            ]
+            sample_record["reference_logps"] = [
+                float(value) for value in reference_logps.cpu()
+            ]
             sample_file.write(json.dumps(sample_record, ensure_ascii=False) + "\n")
             sample_file.flush()
-            if not sample_record["accepted"]:
-                progress.set_postfix(status="skipped: no reward variance")
-                sample_attempt += 1
-                continue
 
             for optimization_epoch in range(config.training.optimization_epochs):
                 wrapper.model.train()

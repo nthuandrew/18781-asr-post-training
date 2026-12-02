@@ -18,6 +18,7 @@ from data_prep.instruction_dataset import (
     InstructionDatasetConfig,
 )
 from evaluation.instruction_metrics import instruction_metrics
+from evaluation.ifeval_metrics import ifeval_metrics
 from evaluation.spoken_qa_metrics import spoken_qa_metrics
 from models.audio_llm import AudioLLMInterface, build_audio_llm_wrapper
 
@@ -115,6 +116,13 @@ def evaluate(config: dict[str, Any]) -> dict[str, dict[str, float]]:
             if example.task_type == "spoken_qa":
                 metrics = spoken_qa_metrics(
                     prediction, tuple(example.metadata.get("answers", (example.response,)))
+                )
+            elif example.task_type == "spoken_ifeval":
+                metrics = ifeval_metrics(
+                    prediction,
+                    prompt=example.metadata["prompt"],
+                    instruction_id_list=example.metadata["instruction_id_list"],
+                    kwargs=example.metadata["kwargs"],
                 )
             else:
                 metrics = instruction_metrics(

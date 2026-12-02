@@ -46,6 +46,13 @@ def build_controlled_preference(example: AudioInstructionExample) -> AudioPrefer
         if not rejected:
             rejected = "I cannot determine the answer from the audio."
         error_type = "wrong_answer"
+    elif example.task_type == "spoken_ifeval":
+        rejected = str(example.metadata.get("rejected", "")).strip()
+        if not rejected:
+            raise ValueError(
+                "Spoken-IFEval DPO requires an audited rejected response in metadata"
+            )
+        error_type = "constraint_violation"
     elif example.task_type == "structured_output":
         # Preserve the transcript and entities while violating strict JSON with
         # Python-dict quoting. This is a harder, format-isolating negative than

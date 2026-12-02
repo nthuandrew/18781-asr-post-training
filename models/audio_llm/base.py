@@ -13,6 +13,21 @@ class AudioLLMInterface(ABC):
     def generate(self, audio: Any, instruction: str, **kwargs: Any) -> str:
         """Generate one text response conditioned on audio and an instruction."""
 
+    def generate_candidates(
+        self,
+        audio: Any,
+        instruction: str,
+        num_candidates: int,
+        **kwargs: Any,
+    ) -> list[str]:
+        """Generate candidates together when supported, otherwise sequentially."""
+        if num_candidates <= 0:
+            raise ValueError("num_candidates must be positive")
+        return [
+            self.generate(audio, instruction, **kwargs)
+            for _ in range(num_candidates)
+        ]
+
     @abstractmethod
     def sft_loss(self, audio: Any, instruction: str, target: str) -> Any:
         """Return assistant-only teacher-forced loss for one example."""

@@ -1,0 +1,29 @@
+model:
+  family: qwen2_5_omni
+  name: Qwen/Qwen2.5-Omni-3B
+  adapter_path: null
+  dtype: bfloat16
+  load_in_4bit: true
+
+dataset:
+  format: spoken_ifeval_manifest
+  path: data/spoken_ifeval_full/manifest_eval.jsonl
+  subset: null
+  split: eval
+  sampling_rate: 16000
+  examples: 128
+  selection: head
+  task_types: [spoken_ifeval]
+  instruction_split: eval
+
+evaluation:
+  conditions: [correct_audio]
+
+generation:
+  max_new_tokens: 384
+  do_sample: false
+
+runtime:
+  seed: 13
+  device: cuda
+  output_dir: outputs/qwen25_omni_spoken_ifeval_base_eval_deadline

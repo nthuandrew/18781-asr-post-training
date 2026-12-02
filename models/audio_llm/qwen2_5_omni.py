@@ -182,16 +182,35 @@ class Qwen2_5OmniWrapper(AudioLLMInterface):
         return full_inputs, labels
 
     def generate(self, audio: Any, instruction: str, **kwargs: Any) -> str:
+        return self.generate_candidates(audio, instruction, 1, **kwargs)[0]
+
+    def generate_candidates(
+        self,
+        audio: Any,
+        instruction: str,
+        num_candidates: int,
+        **kwargs: Any,
+    ) -> list[str]:
+        if num_candidates <= 0:
+            raise ValueError("num_candidates must be positive")
         inputs = self._process([self._render(instruction)], [audio])
-        generation_kwargs = {"max_new_tokens": 64, "do_sample": False, **kwargs}
+        generation_kwargs = {
+            "max_new_tokens": 64,
+            "do_sample": False,
+            "num_return_sequences": num_candidates,
+            **kwargs,
+        }
         with torch.no_grad():
             generated = self.model.generate(**inputs, **generation_kwargs)
         response_ids = generated[:, inputs["input_ids"].shape[1] :]
-        return self.processor.batch_decode(
+        return [
+            response.strip()
+            for response in self.processor.batch_decode(
             response_ids,
             skip_special_tokens=True,
             clean_up_tokenization_spaces=False,
-        )[0].strip()
+            )
+        ]
 
     def generate_text_only(self, instruction: str, **kwargs: Any) -> str:
         inputs = self.processor(

@@ -24,6 +24,7 @@ SUPPORTED_TASKS = {
     "entity_preservation",
     "structured_output",
     "spoken_qa",
+    "spoken_ifeval",
 }
 
 TRAIN_INSTRUCTIONS: dict[str, tuple[str, ...]] = {
@@ -210,10 +211,14 @@ class HFAudioInstructionDataset:
         unknown = set(config.task_types) - SUPPORTED_TASKS
         if unknown:
             raise ValueError(f"Unsupported task types: {sorted(unknown)}")
-        if config.format == "spoken_qa_manifest":
-            if config.task_types != ("spoken_qa",):
+        if config.format in {"spoken_qa_manifest", "spoken_ifeval_manifest"}:
+            expected_task = {
+                "spoken_qa_manifest": "spoken_qa",
+                "spoken_ifeval_manifest": "spoken_ifeval",
+            }[config.format]
+            if config.task_types != (expected_task,):
                 raise ValueError(
-                    "spoken_qa_manifest requires task_types: [spoken_qa]"
+                    f"{config.format} requires task_types: [{expected_task}]"
                 )
             manifest_path = Path(config.path)
             rows = [
@@ -250,7 +255,7 @@ class HFAudioInstructionDataset:
         self.seed = seed
 
     def __len__(self) -> int:
-        if self.config.format == "spoken_qa_manifest":
+        if self.config.format in {"spoken_qa_manifest", "spoken_ifeval_manifest"}:
             return len(self.dataset)
         return len(self.dataset) * len(self.config.task_types)
 
@@ -269,6 +274,56 @@ class HFAudioInstructionDataset:
         return np.asarray(samples, dtype=np.float32)
 
     def __getitem__(self, index: int) -> AudioInstructionExample:
+        if self.config.format == "spoken_ifeval_manifest":
+            row = self.dataset[int(index)]
+            audio_path = Path(row["audio_path"])
+            if not audio_path.is_absolute():
+                audio_path = self.manifest_path.parent / audio_path
+            prompt = str(row["prompt"]).strip()
+            response = str(
+                row.get("response") or "No reference response is provided."
+            ).strip()
+            instruction_ids = [
+                str(value) for value in row.get("instruction_id_list", ())
+            ]
+            kwargs = list(row.get("kwargs", ()))
+            if not prompt or not instruction_ids or len(instruction_ids) != len(kwargs):
+                raise ValueError(
+                    f"Invalid Spoken-IFEval row {row.get('id')}: constraints mismatch"
+                )
+            generic_instruction = {
+                "train": (
+                    "Follow every instruction in the spoken request. Return only the requested response."
+                ),
+                "eval": (
+                    "Listen carefully and follow every instruction in the spoken request."
+                ),
+            }.get(self.config.instruction_split)
+            if generic_instruction is None:
+                raise ValueError(
+                    "Spoken-IFEval instruction_split must be 'train' or 'eval'"
+                )
+            return AudioInstructionExample(
+                sample_id=str(row["id"]),
+                audio=self._decode_audio(
+                    {"path": str(audio_path), "bytes": None},
+                    self.config.sampling_rate,
+                ),
+                instruction=generic_instruction,
+                response=response,
+                reference=prompt,
+                task_type="spoken_ifeval",
+                metadata={
+                    "source_id": str(row.get("source_id", row["id"])),
+                    "audio_path": str(audio_path),
+                    "prompt": prompt,
+                    "instruction_id_list": instruction_ids,
+                    "kwargs": kwargs,
+                    "rejected": str(row.get("rejected", "")).strip(),
+                    "duration_seconds": row.get("duration_seconds"),
+                    "instruction_split": self.config.instruction_split,
+                },
+            )
         if self.config.format == "spoken_qa_manifest":
             row = self.dataset[int(index)]
             audio_path = Path(row["audio_path"])
