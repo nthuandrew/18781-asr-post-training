@@ -15,6 +15,7 @@ dataset:
   train_examples: null
   eval_examples: null
   selection: shuffle
+  train_text_transform: format_sft_v1
 
 training:
   steps: null
@@ -36,4 +37,4 @@ reward:
 runtime:
   seed: 13
   device: cuda
-  output_dir: outputs/dpo_full_v3
+  output_dir: outputs/dpo_full_v4
