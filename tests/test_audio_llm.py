@@ -252,7 +252,7 @@ def test_spoken_ifeval_deadline_grpo_uses_aggressive_safe_batches() -> None:
     assert config.training.steps == 64
     assert config.training.num_generations == 8
     assert config.training.generation_batch_size == 8
-    assert config.training.logprob_micro_batch_size == 2
+    assert config.training.logprob_micro_batch_size == 1
     assert config.training.optimization_epochs == 1
 
 
