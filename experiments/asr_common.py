@@ -68,6 +68,8 @@ class RewardConfig:
     punctuation_weight: float = 0.25
     disfluency_weight: float = 0.25
     edit_error_weight: float = 0.25
+    # Penalty on symbols that no other reward term can see. 0.0 disables it.
+    unseen_symbol_weight: float = 0.0
 
 
 @dataclass

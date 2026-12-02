@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
+import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -41,6 +43,18 @@ class GRPOTrainingConfig:
     log_candidates: bool = False
     optimization_epochs: int = 1
     batch_size: int = 1
+    # How the candidates of one utterance are weighted in the policy loss.
+    # "uniform": every beam candidate counts equally (original behaviour).
+    # "posterior": each candidate is weighted by its probability under the
+    # policy, renormalized over the beam, and the baseline is the expected
+    # reward under those weights (minimum-risk training over the n-best list).
+    candidate_weighting: str = "uniform"
+    # Save the policy at the end of every epoch, so a run that degenerates late
+    # still leaves a usable earlier checkpoint.
+    checkpoint_every_epoch: bool = False
+    # With checkpoint_every_epoch, also score this many evaluation utterances
+    # at the end of every epoch (0 disables the evaluation).
+    epoch_eval_examples: int = 0
 
 
 @dataclass
@@ -76,7 +90,44 @@ def group_advantages(rewards: Sequence[float], eps: float = 1.0e-6) -> list[floa
     return [float(value) for value in normalized]
 
 
-def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
+class _HeadOfDataset:
+    """The first ``size`` rows of a dataset, for the short end-of-epoch evaluation."""
+
+    def __init__(self, dataset: ASRDataset, size: int) -> None:
+        self.dataset = dataset
+        self.size = min(int(size), len(dataset))
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        if not 0 <= int(index) < self.size:
+            raise IndexError(index)
+        return self.dataset[int(index)]
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state:
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def train(
+    config: GRPOConfig, train_set: ASRDataset, eval_set: ASRDataset | None = None
+) -> Path:
     common = config.common
     training = config.training
     runner = OWSMModel(
@@ -97,6 +148,9 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
         raise ValueError("training.optimization_epochs must be positive")
     if training.batch_size <= 0:
         raise ValueError("training.batch_size must be positive")
+    if training.candidate_weighting not in {"uniform", "posterior"}:
+        raise ValueError("training.candidate_weighting must be 'uniform' or 'posterior'")
+    posterior_weighting = training.candidate_weighting == "posterior"
 
     progress = tqdm(
         range(total_steps),
@@ -108,7 +162,7 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
     optimizer_step = 0
     skipped = 0
 
-    def update_batch() -> None:
+    def _apply_update() -> None:
         nonlocal optimizer_step
         if not pending:
             return
@@ -127,6 +181,28 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                 samples, hypothesis_groups, length_normalize=True
             )
             runner.model = policy_model
+            if posterior_weighting:
+                old_total_logps = runner.batch_sequence_log_probs(
+                    samples, hypothesis_groups, length_normalize=False
+                )
+                for group, total_logp in zip(pending, old_total_logps):
+                    # Probability of each candidate under the current policy,
+                    # renormalized over the beam.
+                    weights = torch.softmax(total_logp.float(), dim=0)
+                    rewards = group["rewards"]
+                    baseline = (weights * rewards).sum()
+                    # Divide by the unweighted spread so the scale matches the
+                    # uniform advantages.
+                    group["advantages"] = (rewards - baseline) / (
+                        rewards.std(unbiased=False) + 1.0e-6
+                    )
+                    group["weights"] = weights
+                    group["sample_record"]["candidate_weights"] = [
+                        float(value) for value in weights.cpu()
+                    ]
+                    group["sample_record"]["advantages"] = [
+                        float(value) for value in group["advantages"].cpu()
+                    ]
         for group, old_logp, reference_logp in zip(
             pending, old_logps, reference_logps
         ):
@@ -151,9 +227,13 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                 clipped = ratio.clamp(
                     1.0 - training.clip_epsilon, 1.0 + training.clip_epsilon
                 )
-                policy_loss = -torch.minimum(
+                surrogate = torch.minimum(
                     ratio * group["advantages"], clipped * group["advantages"]
-                ).mean()
+                )
+                if posterior_weighting:
+                    policy_loss = -(group["weights"] * surrogate).sum()
+                else:
+                    policy_loss = -surrogate.mean()
                 log_ratio = group["reference_logp"] - policy_logp
                 kl = (torch.exp(log_ratio) - log_ratio - 1.0).mean().clamp_min(0.0)
                 loss = policy_loss + training.kl_beta * kl
@@ -222,6 +302,104 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
             grad_norm=f"{record['grad_norm']:.4f}",
         )
 
+    oom_batches = 0
+
+    def update_batch() -> None:
+        """Apply one update, skipping the batch if scoring it exhausts GPU memory.
+
+        Every hypothesis in a batch is padded to the longest one and scored
+        against the full vocabulary, so a single degenerate hypothesis (for
+        example a long loop of one token) can ask for more memory than the GPU
+        has. That batch is dropped and logged instead of ending the run.
+        """
+        nonlocal oom_batches
+        if not pending:
+            return
+        model_before = runner.model
+        out_of_memory = False
+        try:
+            _apply_update()
+        except torch.OutOfMemoryError:
+            out_of_memory = True
+        if not out_of_memory:
+            return
+        # _apply_update swaps in the frozen reference model while scoring.
+        runner.model = model_before
+        optimizer.zero_grad(set_to_none=True)
+        oom_batches += 1
+        training_logger.write(
+            {
+                "skipped_batch": "cuda_out_of_memory",
+                "optimizer_step": optimizer_step,
+                "epoch": pending[0]["epoch"],
+                "sample_ids": [group["sample"]["id"] for group in pending],
+                "max_hypothesis_chars": max(
+                    len(hypothesis) for group in pending for hypothesis in group["hypotheses"]
+                ),
+                "oom_batches_so_far": oom_batches,
+            }
+        )
+        pending.clear()
+        if runner.device.type == "cuda":
+            torch.cuda.empty_cache()
+        progress.set_postfix(status=f"skipped batch: CUDA out of memory ({oom_batches})")
+
+    epoch_records: list[dict[str, Any]] = []
+
+    def end_of_epoch(epoch: int) -> None:
+        """Save the policy and, if configured, score a short evaluation.
+
+        The evaluation loads the saved checkpoint into a separate beam-1 model,
+        exactly as the final evaluation does, so the numbers are comparable to
+        comparison.json. It must never end the training run, so a failure is
+        recorded and training continues.
+        """
+        if not training.checkpoint_every_epoch:
+            return
+        output_dir = Path(common.runtime.output_dir)
+        checkpoint_dir = output_dir / "checkpoints"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        epoch_path = checkpoint_dir / f"epoch_{epoch}.pt"
+        torch.save(
+            {"state_dict": runner.model.state_dict(), "epoch": epoch, "config": config.to_dict()},
+            epoch_path,
+        )
+        record: dict[str, Any] = {
+            "epoch": epoch,
+            "checkpoint": str(epoch_path),
+            "optimizer_step": optimizer_step,
+            "skipped_samples_so_far": skipped,
+            "oom_batches_so_far": oom_batches,
+        }
+        if eval_set is not None and training.epoch_eval_examples > 0:
+            subset = _HeadOfDataset(eval_set, training.epoch_eval_examples)
+            record["eval_examples"] = len(subset)
+            # Building the evaluation model draws random numbers; restore the
+            # generators so the evaluation does not change the training run.
+            rng_state = _capture_rng_state()
+            if runner.device.type == "cuda":
+                torch.cuda.empty_cache()
+            try:
+                record["eval"] = evaluate(common, subset, epoch_path, f"epoch_{epoch}")
+            except (torch.OutOfMemoryError, RuntimeError) as error:
+                record["eval_error"] = repr(error)
+                if runner.device.type == "cuda":
+                    torch.cuda.empty_cache()
+            _restore_rng_state(rng_state)
+        epoch_records.append(record)
+        (output_dir / "epoch_log.json").write_text(
+            json.dumps(epoch_records, indent=2), encoding="utf-8"
+        )
+        summary = record.get("eval")
+        if summary:
+            tqdm.write(
+                f"epoch {epoch}: saved {epoch_path}; "
+                f"WER {summary['wer']:.4f} format {summary['format_compliance']:.4f} "
+                f"on {record['eval_examples']} utterances"
+            )
+        else:
+            tqdm.write(f"epoch {epoch}: saved {epoch_path}")
+
     with (
         JsonlLogger(common.runtime.output_dir, "training_log.jsonl") as training_logger,
         JsonlLogger(common.runtime.output_dir, "training_samples.jsonl") as sample_logger,
@@ -241,6 +419,7 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                     punctuation_weight=config.reward.punctuation_weight,
                     disfluency_weight=config.reward.disfluency_weight,
                     edit_error_weight=config.reward.edit_error_weight,
+                    unseen_symbol_weight=config.reward.unseen_symbol_weight,
                 )
                 for hypothesis in hypotheses
             ]
@@ -273,6 +452,9 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                         "sample_record": sample_record,
                         "hypotheses": hypotheses,
                         "advantages": advantages,
+                        "rewards": torch.tensor(
+                            rewards, device=runner.device, dtype=torch.float32
+                        ),
                         "mean_reward": float(np.mean(rewards)),
                         "reward_std": float(np.std(rewards)),
                         "epoch": sample_record["epoch"],
@@ -280,6 +462,8 @@ def train(config: GRPOConfig, train_set: ASRDataset) -> Path:
                 )
             if len(pending) >= training.batch_size or (step + 1) % len(train_set) == 0:
                 update_batch()
+            if (step + 1) % len(train_set) == 0:
+                end_of_epoch((step + 1) // len(train_set))
         update_batch()
 
     path = Path(common.runtime.output_dir) / "grpo.pt"
@@ -303,7 +487,7 @@ def run(config: GRPOConfig, stage: str = "all") -> dict[str, dict[str, float]]:
     eval_set = ASRDataset(common.dataset, train=False, seed=common.runtime.seed)
     checkpoint = Path(common.runtime.output_dir) / "grpo.pt"
     if stage in {"all", "train"}:
-        checkpoint = train(config, train_set)
+        checkpoint = train(config, train_set, eval_set)
 
     summaries: dict[str, dict[str, float]] = {}
     if stage in {"all", "eval"}:

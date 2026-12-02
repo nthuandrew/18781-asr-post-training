@@ -205,6 +205,37 @@ def edit_error_counts(reference: str, prediction: str) -> dict[str, int]:
     return counts
 
 
+_WORD_INTERNAL_MARK_RE = re.compile(r"(?<=[A-Za-z0-9])['\u2019-](?=[A-Za-z0-9])")
+
+
+def _unseen_symbols(text: str) -> Counter:
+    """Count the characters that no other reward term looks at.
+
+    ``_normalize_text`` keeps only ``[a-z0-9]`` and the punctuation score only
+    reads ``_PUNCTUATION``. Everything else (quote marks, brackets, non-Latin
+    script) is invisible to the lexical and alignment scores. Apostrophes and
+    hyphens inside a word are spelling and are not counted.
+    """
+    stripped = _WORD_INTERNAL_MARK_RE.sub("", text or "")
+    return Counter(
+        character
+        for character in stripped
+        if not character.isspace()
+        and not ("a" <= character.lower() <= "z" or "0" <= character <= "9")
+        and character not in _PUNCTUATION
+    )
+
+
+def unseen_symbol_rate(reference: str, prediction: str) -> float:
+    """Unseen symbols in the prediction beyond those in the reference.
+
+    Expressed per canonical reference word and capped at 1.0, so it is on the
+    same scale as the reference-aware WER.
+    """
+    extra = sum((_unseen_symbols(prediction) - _unseen_symbols(reference)).values())
+    return min(1.0, extra / max(len(_canonical_tokens(reference)), 1))
+
+
 def reference_aware_reward_components(reference: str, prediction: str) -> dict[str, float]:
     """Return auditable reward components for one reference/prediction pair."""
     edits = edit_error_counts(reference, prediction)
@@ -236,8 +267,14 @@ def compute_reference_aware_reward_details(
     punctuation_weight: float = 0.25,
     disfluency_weight: float = 0.25,
     edit_error_weight: float = 0.25,
+    unseen_symbol_weight: float = 0.0,
 ) -> dict[str, float]:
-    """Return weighted reference-aware reward and auditable components."""
+    """Return weighted reference-aware reward and auditable components.
+
+    ``unseen_symbol_weight`` is 0.0 by default, which leaves the reward exactly
+    as before. A positive value subtracts ``unseen_symbol_rate`` so that symbols
+    the other terms cannot see are no longer free.
+    """
     components = reference_aware_reward_components(reference, hypothesis)
     weights = {
         "number_score": number_weight,
@@ -260,12 +297,18 @@ def compute_reference_aware_reward_details(
         " ".join(reference_tokens), " ".join(hypothesis_tokens)
     ) / max(len(reference_tokens), 1)
     penalty = max(0.0, reference_aware_wer - wer_tolerance)
+    symbol_rate = unseen_symbol_rate(reference, hypothesis)
     return {
         **components,
         "alignment_score": alignment_score,
         "wer": raw_wer,
         "reference_aware_wer": reference_aware_wer,
-        "reward": float(format_weight * alignment_score - wer_weight * penalty),
+        "unseen_symbol_rate": symbol_rate,
+        "reward": float(
+            format_weight * alignment_score
+            - wer_weight * penalty
+            - unseen_symbol_weight * symbol_rate
+        ),
     }
 
 
@@ -280,6 +323,7 @@ def compute_reference_aware_reward(
     punctuation_weight: float = 0.25,
     disfluency_weight: float = 0.25,
     edit_error_weight: float = 0.25,
+    unseen_symbol_weight: float = 0.0,
 ) -> float:
     """Reward reference-aligned formatting while penalizing recognition errors."""
     return compute_reference_aware_reward_details(
@@ -293,6 +337,7 @@ def compute_reference_aware_reward(
         punctuation_weight=punctuation_weight,
         disfluency_weight=disfluency_weight,
         edit_error_weight=edit_error_weight,
+        unseen_symbol_weight=unseen_symbol_weight,
     )["reward"]
 
 
